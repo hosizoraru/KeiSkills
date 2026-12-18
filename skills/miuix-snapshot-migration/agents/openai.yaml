@@ -1,0 +1,4 @@
+interface:
+  display_name: "MIUIX Snapshot Migration"
+  short_description: "Upgrade, audit, and verify MIUIX snapshots"
+  default_prompt: "Use $miuix-snapshot-migration to upgrade this project to the latest published MIUIX snapshot and verify the migration."
