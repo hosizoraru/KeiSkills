@@ -1,0 +1,4 @@
+interface:
+  display_name: "MIUIX OS4 Glass Adaptation"
+  short_description: "Adapt and verify MIUIX OS4 Glass interfaces"
+  default_prompt: "Use $miuix-os4-adaptation to adapt this project's OS4 Glass interface and verify the affected layouts and interactions."
