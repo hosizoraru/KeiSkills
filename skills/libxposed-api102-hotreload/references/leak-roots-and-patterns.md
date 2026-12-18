@@ -1,0 +1,71 @@
+# ClassLoader 泄漏根全景清单、并发退场模式与 ART DEX 安全回收策略
+
+本文汇总 **KeiHome** 与 **KeiMi** 在 Android 15–17 / HyperOS 4 + `libxposed` API 102 下经真实 HPROF 堆转储、字节码与连续多轮真机验证确立的泄漏根因及并发模式。
+
+---
+
+## 1. 14 类已实证 ClassLoader 泄漏根及精确修法
+
+| # | 泄漏根与强引用链 | 典型宿主 / 症状 | 标准根治模式 |
+| --- | --- | --- | --- |
+| 1 | **工作线程 `contextClassLoader` 继承**：Java `Thread` / `HandlerThread` 会自动继承创建线程（即旧模块加载器）作为 `contextClassLoader` | 所有在宿主内起线程的模块；长期累积触发上限 | 所有模块线程与 `ThreadFactory` 创建时显式设定 `isDaemon = true` 且 `contextClassLoader = ClassLoader.getSystemClassLoader()`。 |
+| 2 | **`Executors.newSingleThreadExecutor()` 的 JDK `Cleaner` 强根**：`AutoShutdownDelegatedExecutorService.shutdown()` 会触发 `cleanable.clean()`，但继承自父类的 **`shutdownNow()` 不会解除 Cleaner 注册** | `Cleaner registered list -> PhantomCleanableRef -> AutoShutdownDelegatedExecutorService -> ThreadPoolExecutor.threadFactory -> old ClassLoader` | 使用 `shutdownNowAndRelease()`：在 `try { executor.shutdownNow() }` 之后，**在 `finally` 再调用公开 `executor.shutdown()`**，接着 `awaitTermination` 并 `join` 已追踪线程。 |
+| 3 | **`kotlinx.coroutines.Dispatchers.IO` / `Default`**：加载在模块 `ClassLoader` 内的 `DefaultScheduler` 创建常驻核心线程 | 宿主进程内跑协程导致整代加载器永久不死（如 Bilibili 上报线程） | 宿主进程内禁用 `Dispatchers.IO`/`Default`；改用模块自管且启用 `allowCoreThreadTimeOut(true)` 的 `ThreadPoolExecutor` + 系统 `contextClassLoader` + 追踪每个创建出的线程并在 `retire()` 中 join。 |
+| 4 | **宿主共享线程上的 `ThreadLocal`（自建及 `SQLiteDatabase.mThreadSession`）**：Binder 线程池线程或主线程长期存活，其 `ThreadLocalMap` 持有模块类或 `SQLiteConnectionPool.mClosedBy -> Throwable.backtrace -> old Class` | `system_server` 重入标记；跨进程服务查询 DB 尽管每次关 Cursor 仍留旧代 | ① 禁止用 `ThreadLocal` 存模块类型/闭包做重入锁（改用 `ConcurrentHashMap.newKeySet<Int>()` 存 `Process.myTid()` 或仅传引导类 `BooleanArray(1)`）；<br>② 在宿主进程自建 SQLite 查询时，事务与 Cursor 结束后于 `finally` 清理当前线程 `SQLiteDatabase.mThreadSession` 的 `ThreadLocal.remove()` 再 `helper.close()`。 |
+| 5 | **`LoadedApk` 注册诊断异常栈**：`LoadedApk.mReceivers` / `mServices` → `ReceiverDispatcher.mLocation` → `IntentReceiverLeaked.backtrace` 存有 ART 原始 `Class<?>` 数组（当宿主在模块 Hook 调用栈内注册接收器/服务时产生） | 互传、SystemUI、`system_server`、跨设备服务无模块自漏却滞留旧代 | 绝不能注销宿主自身的 Receiver。在交接后的后台整理线程里，于注册表锁外快照 `mBoundApplication`、`mSystemContext` 及 `mPackages` 中的 `mLocation` / `mUnregisterLocation`，只筛选原始 `backtrace` 含目标退役 `ClassLoader` 的 `Throwable`，调用其公开 `getStackTrace()` 转为纯字符串 `StackTraceElement[]` 释放 `Class<?>`（`ModulePlatformRoots` / `ModuleRegistrationTraceCache`）。 |
+| 6 | **`ConnectivityManager.sMethodFlagsCache`**：框架 `LruCache<Class<*>, ...>(100)` 按 `Class` 缓存 `NetworkCallback` 标志位；`unregisterNetworkCallback()` 只移实例不移类键 | SystemUI 多次热重载后仍被 `sMethodFlagsCache` 钉住多代加载器 | 先注销并排空全部自建 `NetworkCallback`，再通过 `LruCache.snapshot()` / `remove()` 仅删除 `key.classLoader === retiredLoader` 的条目（不调 `evictAll()`）。 |
+| 7 | **`Parcel.mCreators` / `sPairedCreators` 缓存**：`LoadedApk.ReceiverDispatcher.Args` 先将 Intent `extras` 加载器设为模块 `ClassLoader`，再执行 `prepareToEnterProcess` 读取 `BluetoothDevice` 等跨进程对象，导致引导类 `Creator` 被缓存到模块加载器键下 | 广播接收后旧加载器被 `Parcel` 静态 Map 强引用 | **按风险分级选型**：<br>① **保守观测（KeiHome 基线）**：因为 AOSP `readParcelableCreatorInternal` 先在 `sPairedCreators` 锁外读取再进锁写入，直接删桶有并发风险，故默认仅作诊断观测；<br>② **严格受控清理（KeiMi 路径）**：仅在无 `-g` HPROF 实证确为主强根、且先核对本机 `framework.jar` 锁契约、且确保所属代全部广播及回调彻底排空后，在 `synchronized(sPairedCreators)` 下仅移除该已退役加载器的键。 |
+| 8 | **系统 Binder 回调包装捕获字段**：如 `TelephonyRegistryManager$1` 在 `JNI global root` 下同时捕获 `val$listener` 与 `val$executor`；调用公开 `removeOnSubscriptionsChangedListener` 后本地 Map 已删，但远端释放前 Binder wrapper 仍强持有旧模块类 | SystemUI 订阅监听在连续热重载后偶发被 JNI 根拉住 | 注册时记录该唯一平台 Binder wrapper 身份；注销并排空后验证本地 Map 已移除，仅对属于本代的包装对象将捕获的 listener/executor 替换为**平台自带的空操作实现与平台 mainExecutor**（绝不可换成模块自己的空 lambda！）。 |
+| 9 | **传给系统注册表的动态 `Proxy` 未正确实现 `equals`**（如 `BluetoothAdapter.OnMetadataChangedListener` 返回 `null` 导致公开 `unregister` 失败） | `system_server` 蓝牙元数据监听残留多代 | 所有传入系统注册表的动态 `Proxy` 的 `InvocationHandler` 必须妥善分发 `Object.equals`/`hashCode`/`toString`。 |
+| 10 | **自定义 `View` 子类 / 匿名 `ViewOutlineProvider` / `Drawable` 与 Compose `SlotTable`**：① OEM 或第三方扩展（如 `com.os4.musiccover.d`）会把插入系统的 `View::class.java` 缓存在静态 `HashMap` 中；② Compose `MutableState` / `SlotTable` 会持有模块对象与 `Proxy` `InvocationHandler` | SystemUI 连续 16 次更新触发 `MAX_PENDING`；Bilibili 切后台后仍不释放旧加载器 | ① 注入系统 UI 时**绝不继承 `View`**（只组合原生 `FrameLayout`/`View` + 系统 `ShapeDrawable`），分离时置空 `background = null` 并重置 `outlineProvider = ViewOutlineProvider.BACKGROUND`；<br>② 挂在宿主 View Tag 或 Compose `MutableState` 的快照严格只存引导类 `Object[]`；<br>③ 携带 Compose 浮层的场景在分离/退场时立即调 `AbstractComposeView.disposeComposition()`（Activity 未销毁时再重建空壳或随新代恢复）。 |
+| 11 | **未取消的 `Handler` 消息与帧/布局监听**：`registerFrameCommitCallback`、匿名 `decor.post { ... }`、`nightModeHandler` 延时消息 | Bilibili、SystemUI 退场瞬间或之后回调触碰已退役对象 | 全部保存显式回调对象 / 具名 `Runnable` 引用，在 `close()` / `prepare` 中无条件注销并 `removeCallbacksAndMessages`。 |
+| 12 | **跨代重复 `new PathClassLoader`**：如为获取外部包（如 `com.miui.aod`）资源/类每次更新新建一个 `PathClassLoader` | `system_server` 每次产生一个无法复用且易落入系统缓存的新加载器 | 复用系统已缓存的 `LoadedApk` 加载器：`context.createPackageContext(pkg, CONTEXT_INCLUDE_CODE or CONTEXT_IGNORE_SECURITY).classLoader`。 |
+| 13 | **Scoped 宿主内直接用 `MMKV` / 未 `destroy()` 的 `DexKit`**：MMKV JNI 会对 `com.tencent.mmkv.MMKV` 类持有永不 `JNI_OnUnload` 的全局引用；`DexKitCacheBridge.RecyclableBridge.close()` 只把 wrapper 放进弱引用池 | AICR / 超级小爱等宿主内积压 9 个旧加载器 | 把 `MMKV` + `DexKit` 收拢到**不在 `scope.list` 内**的独立 `:resolver` Provider 进程，宿主仅收发序列化字符串；`RecyclableBridge` 在 `finally` 中必调 `destroy()`。 |
+| 14 | **未替换 / 未接管的继承 `HookHandle`**：功能未启用、异步分阶段安装延迟或新代找不到宿主 `ClassLoader` 时遗留的旧句柄 | 旧代 `Hooker` 闭包持续被框架 Hook 链强引用执行 | 新代 `onHotReloaded()` 中对所有未替换句柄 fail-closed 执行 `unhook()`；异步阶段初始化前可用透传 `{ it.proceed() }` 中和旧代回调（`neutralizeRetired`）。 |
+| 15 | **LSPosed 2.2.2-log (7971) 应用进程冷启动首代框架句柄表常驻（框架侧非模块泄漏）**：`ROOT:JNI_GLOBAL -> Host PathClassLoader -> ActivityThread$<RandomName>.d[0][51] -> .c -> .b -> LspModuleClassLoader` | 所有应用进程（含零 Hook 被动哨兵）最低停在 `pending=1`，唯独 `system_server` 可归 `pending=0`；原无差异预算会反复对首代打无效 GC 并饿死后续干净旧代 | **严禁反射修改框架私有 `ActivityThread$<RandomName>` 表**，也不放宽 `MAX_PENDING` 上限。<br>排查时须通过无 `-g` HPROF + `smaps` 区分「冷启动第 1 代被框架 `d[0][51]` 持有」与「后续热重载代零强根」；在 `RetiredDexQueue` 中对耗尽无进展预算仍强可达的旧代做纯引导类 `stalled` 隔离（仅在单个常驻首代时一次性重置普通尾量预算并保留冷却与 `tailDelay`，新代关闭后不对已隔离首代再打 GC；若出现 ≥2 个强可达旧代则停止续费防泄漏死循环；自然 GC 清空后自动移出 `stalled` 支持 `pending=0`）。 |
+
+---
+
+## 2. 经实机千锤百炼的并发与退场设计模式
+
+### 2.1 可逆两阶段事务（`prepare` → `saveState` → `commit`）
+- **`prepare()`**：
+  1. 原子关闭新工作/新 Hook 准入（`HookHotReloadCallGate`）。
+  2. 在**释放监视器锁之后**等待在途调用计数归零（带超时，如 `750ms–1s`；**如当前就在主线程且需阻塞等待未结束任务，直接返回 `false` 拒绝，严禁阻塞 Looper**）。
+  3. 停并排空工作线程、主线程已投递任务（`MainThreadRuntimeBarrier` 把哨兵标记排到目标 Looper 队首等待）及外部回调；同时按「退役前归属 + 已尝试注销」双标志记录所有外部注销。
+- **失败回滚 `abort()`**：
+  - 严格按 `prepare` 的**精确逆序**重启工作器、对每个「退役前拥有且尝试过注销」的项执行补偿再注册、重开准入。只有全部补偿确认成功才安全返回 `false`；补偿失败则上抛不可逆降级状态 `restartRequired`。
+- **单向 `commit()`**：
+  - 仅在 `param.setSavedInstanceState(...)` 成功后调用：清空持有引用、销毁已证明空闲的一次性启动 worker、再做一次主线程尾部 drain。**进入 `commit` 后绝不能因异常再返回 `false`**，避免框架继续运行一个半关闭的旧代。
+
+### 2.2 常见竞态陷阱防线
+- **`RetiringHandlerThread` 世代防逃逸**：在 `prepare()` 与 `stop()` 竞态时引入单调递增 `stopGeneration` 计数、跟踪所有待停线程集合并配 `interrupt()`，防止刚启动的子线程漏进排空等待。
+- **非 ABA 令牌 CAS（如 `BilibiliFooterRetirement`）**：切主线程清理不用 `FutureTask.get()` 长阻塞，改为每次尝试分配唯一 `Attempt` 对象做 CAS（`ACTIVE -> Attempt -> CLAIMED -> RETIRED`）；超时前若尚未 `CLAIMED`，立即把状态原子还原为 `ACTIVE`，迟到的主线程任务见令牌不符直接成为空操作。
+- **外部进程瞬时竞争与 Direct-Boot 解锁**：更新后模块 `ContentProvider` 可能短暂不可达（`Unknown authority`）或目标同伴进程同步热重载（`UnsupportedContract`），Client 侧保留有界指数退避重试（如 `500/1000/2000/4000ms`）；在 OTA 开机早期须检测 `UserManager.isUserUnlocked`，未解锁前跳过或延后跨进程状态发布。
+- **零 Hook 进程与历史只含 `close()` 的宿主**：前者直接 O(1) 返回 `true`；后者暂不放进可回滚 `prepare`，仅放在 `setSavedInstanceState` 成功后的 `commit` 阶段执行并把失败标为 `restartRequired`，避免拒绝路径提前弄死旧代。
+
+---
+
+## 3. 退役 DEX 回收分层策略（Android 15–17 / ART API 37）
+
+Android ART 中，旧 `ClassLoader` 变成不可达并**不**自动等价于匿名 DEX 映射 `[anon:dalvik-DEX data]` 立即卸载；`DexFile.finalize()` 只尝试关闭一次，失败会抛出 `java.lang.AssertionError: Failed to close dex file in finalizer.` 并在重度常驻服务积累数 GiB ZRAM 占用。按模块体量与目标进程特性分两层处理：
+
+### Tier 1：轻量代际台账 + 延迟错峰 GC 提示（适合 KeiHome 等精简 Java 宿主）
+- 在 `savedInstanceState` 仅维护引导类台账 `RetiredGenerationLedger`（记录每代 ID、时间戳与 `WeakReference<ClassLoader>`，严格校验字段精确类，设置上限如 `MAX_PENDING = 16`）。
+- 新代 `onHotReloaded()` **不阻塞 Binder 线程**：在有界可排空守护线程中先静默等待一段 settle 窗口（如 `>= 250ms–5s`）避开交接帧，再跑 `ModulePlatformRoots` 栈物化；仅在非 `system_server` 且较安静的应用宿主（且达到阈值或间隔周期）触发一次 `Runtime.getRuntime().gc()` 提示，不靠高频强 GC 换回收。
+
+### Tier 2：重度多作用域常驻服务的安全 `DexFile.close()`（KeiMi 模式，API 37 硬规则）
+如果需要在宿主中主动调用 `DexFile.close()` 防止常驻服务（SystemUI / 互传 / 跨设备服务）DEX 无限积压，**必须全部满足以下 6 条缺一不可的条件**：
+
+1. **禁止使用 `Reference.get()` 轮询存活**：存活探测全部改用 Java 16+ / Android **`Reference.refersTo(null)`**，避免在 R8/JIT 栈帧上短暂重新延长旧加载器生命周期。
+2. **禁止仅凭 `WeakReference` 清空关闭 DEX**：在 HyperOS 4 / ART API 37 上，`WeakReference` 清空时 ART 并发线程可能仍在 `ConcurrentCopying::ReclaimPhase → ClassLinker::CleanupClassLoaders → ClassHierarchyAnalysis::ResetSingleImplementationInHierarchy` 阶段遍历该加载器。此时立刻调 `DexFile.close()` 会直接导致 **SIGSEGV 崩溃**（使 SystemUI 进入 LSPosed 安全模式）。
+3. **必须建立“虚引用 + 完成 GC 屏障”**：
+   - 先观测到配对的 **`PhantomReference`** 清空；
+   - 记录此刻 `Debug.getRuntimeStat("art.gc.gc-count")` 完成 GC 次数，**本次观察不关闭**；
+   - 直到后续某次读取到 `art.gc.gc-count` **严格大于**屏障建立时的计数（计数缺失、解析失败或回退时重设屏障且不关闭），才允许在无队列锁的背景下调用公开 `DexFile.close()` 并核对 `mInternalCookie` 是否清零。
+4. **有预算 + 进度记账的后台 GC 提示 + 静默窗口**：
+   - 只有在队列出现 `postAdoptQuietMillis`（例如 **≥ 5 秒 + 按 PID 抖动**）之后才允许安排后台提示，彻底把 `77–108ms` 的 STW 停顿移出多进程并发自动热重载交接窗（避免把缓存态进程推向 UMMS 回收）。
+   - 无实际进度（既未新清弱/虚引用也未真实关掉 DEX）时严格封顶次数（如普通 2 次 + ≥4 代时备用 2 次，冷却 ≥ 30 秒，且**绝不因再次热重载而重置冷却与配额**）。
+   - **框架常驻单首代隔离（针对 LSPosed 7971 应用进程 `d[0][51]` 固定 `pending=1`）**：当某强可达旧代已耗尽当前层级无进展预算时将其记入纯引导类 `stalled` 集合；仅剩 `stalled` 代时暂停主动 `aged-tail` 提示并重置 `tailDueAt`（保留 `dueAt` 冷却与被动 `ReferenceQueue` 监听，避免新代关闭后反复白打 GC，且不阻断自然 GC 清空归零）；仅在 `stalledCount <= 1` 时一次性归零普通尾量计数，使后续干净热重载旧代无需囤满 4 代即可按 `tailDelayMillis` 及时回收；一旦出现第 2 个强可达泄漏代立即封顶，绝不演变为无限 GC 循环。
+5. **只关本代 `DexClassLoader` 自有 `DexFile`**：从当前模块 `BaseDexClassLoader.pathList -> dexElements -> dexFile` 只捕获模块自己的平台 `DexFile` 对象传给新代队列，绝不触碰宿主或框架的 DEX。
+6. **硬容量上限保底**：保留队列上限（如 `8` 代）。到达上限且确认清理仍未收敛时，必须在修改宿主状态前返回 `false` 拒绝本次交接并保持当前活跃代运行，绝对禁止靠继续堆高上限或强改 native cookie 硬过。
