@@ -32,27 +32,37 @@ KeiSkills/
 
 ## Usage & Sync
 
-### Option 1: Sync via Magpie
+### Option 1: Update via Magpie from GitHub (Recommended)
 
-Copy all skills into your local Magpie skills library and distribute them to configured agents:
+Once skills from `hosizoraru/KeiSkills` are tracked in Magpie, pull the latest published changes directly from GitHub:
+
+```bash
+magpie library skill update
+```
+
+### Option 2: Local Copy Fallback (`scripts/sync-to-magpie.sh`)
+
+For offline environments or previewing uncommitted local edits before pushing to GitHub, copy all skills into your local Magpie skills library and distribute them to configured agents:
 
 ```bash
 ./scripts/sync-to-magpie.sh
 ```
+
+> **Note:** Copying locally overwrites the Magpie library folders directly and does not record a GitHub commit hash. Prefer **Option 1** (`git push` + `magpie library skill update`) for normal updates.
 
 Supported environment overrides:
 
 - `MAGPIE_SKILLS_DIR`: target Magpie skills directory (default: `~/.config/magpie/library/skills`)
 - `MAGPIE_SKILL_AGENTS`: comma-separated agent targets (default: `agy,antigravity,claude,codex`)
 
-### Option 2: Direct Copy
+### Option 3: Direct Copy
 
 Copy any folder under `skills/` directly into your project's `.agents/skills/` (or your agent's global skills directory).
 
 ## Workflow (Single Source of Truth)
 
 1. Edit and commit skill updates **only** in this repository under `skills/`.
-2. Run `./scripts/sync-to-magpie.sh` to update your local agent installations.
+2. Push changes to GitHub (`git push`), then run `magpie library skill update` so Magpie pulls from `hosizoraru/KeiSkills` and updates your local agents cleanly.
 3. For consumer repositories that bundle skills for Fork/PR contributors (such as `KeiHome`), copy updated folders from `skills/` into the target repo's `.agents/skills/` as a one-way snapshot rather than editing both places.
 
 ## Scope & Attribution

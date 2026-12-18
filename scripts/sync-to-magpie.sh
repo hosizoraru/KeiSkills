@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Fallback local sync script for offline use or previewing uncommitted edits.
+# For normal updates, commit & push to GitHub first and run:
+#   magpie library skill update
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MAGPIE_SKILLS_DIR="${MAGPIE_SKILLS_DIR:-$HOME/.config/magpie/library/skills}"
 DEFAULT_AGENTS="${MAGPIE_SKILL_AGENTS:-agy,antigravity,claude,codex}"
