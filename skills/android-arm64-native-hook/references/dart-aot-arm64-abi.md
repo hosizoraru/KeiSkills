@@ -1,0 +1,108 @@
+# Dart AOT / Flutter ARM64 ABI、汇编桥接与 GC 栈图契约
+
+本手册沉淀在 Android `arm64-v8a` 上直接对 Flutter `libapp.so`（bare-instructions Dart AOT 快照）编写汇编桥接、内联对象分配与安全调用 Dart 方法的底层规则与真实踩坑教训。
+
+---
+
+## 1. ARM64 Dart AOT 寄存器与对象模型速查
+
+### 1.1 保留寄存器契约
+Dart AOT 不遵循普通 C/C++ 的 AAPCS64 调用约定，以下寄存器具有全局架构语义，桥接代码严禁破坏：
+
+| 寄存器 | Dart AOT 角色 | 关键访问偏移与实操要点 |
+| --- | --- | --- |
+| **`x15`** | **Dart 栈指针（`SPREG`）** | 所有桥接溢出保存与 Dart 入参传递**只能使用 `x15`**（`stp ..., [x15, #-N]!`），**绝不可动用原生 `sp`（CSP）**。Dart 栈传参位于 `[x15, #0]`、`[x15, #8]` 等处。 |
+| **`x21`** | **全局分派表（`GDT`）** | 按 `CID * 8` 索引（如 `bool` CID 63 位于 `[x21, #0x1f8]`）；所有桥接须原样保留。 |
+| **`x22`** | **`NULL_REG`（规范 `null`）** | 规范布尔值为固定偏移：**`true = x22 + 0x20`**、**`false = x22 + 0x30`**；第 4 位（`0x10`）区分 `true`（0）与 `false`（1），可直接 `tbz`/`tbnz reg, #4` 判定。 |
+| **`x26`** | **`THR`（`dart::Thread*`）** | 可作隔离体身份标识。关键字段：**`[x26, #0x60]`** = 年轻代 TLAB `top`；**`[x26, #0x68]`** = TLAB `end`；**`[x26, #0x78]`** = 隔离体静态字段表（`field_table_values_`，每槽 8 字节全长 tagged 指针）。 |
+| **`x27`** | **`PP`（全局对象池）** | Bare-instructions AOT 模式下直接通过 `x27` 寻址常量池（无需 `CODE_REG`/`x24`）。**`[x27, #0x40]`** 为 Dart `late` 哨兵（sentinel），解引用任何字段前须与 `w22`（`null`）和 Smi 位 `#0` 一并排查。 |
+| **`x28`** | **`HEAP_BITS`（压缩堆高 32 位）** | 低 32 位存压缩堆基址的高 32 位。读取压缩指针 `ldur wD, [obj, #off]`（零扩展到 64 位）后，用 **`add xD, xD, x28, lsl #32`** 解压；归属同堆检验用 `lsr x10, reg, #32; cmp w10, w28`。 |
+| **`x29` / `x30`** | **Dart 帧指针 `FP` / 返回地址 `LR`** | 标准序言：`stp x29, x30, [x15, #-0x10]!`（`0xa9bf79fd`）+ `mov x29, x15`（`0xaa0f03fd`）；尾声：`mov x15, x29`（`0xaa1d03ef`）+ `ldp x29, x30, [x15], #0x10`（`0xa8c179fd`）+ `ret`（`0xd65f03c0`）。`[x29, #8]` 为调用方返回 PC，`[x29, #-8..-N]` 为局部变量与 GC 根槽。 |
+| **`x18–x30`、`v8–v15`** | **跨调用保留寄存器** | 桥接除非经精确反汇编证明后续指令必然覆写，否则一律原样保留。 |
+
+### 1.2 Tagged 指针、对象头与内置类型布局
+- **Smi vs HeapObject**：
+  - 最低位 `bit 0 == 0` 为 **Smi**（值为 `n << 1`，有符号解码用 `asr #1` 或 `sbfx`）；
+  - 最低位 `bit 0 == 1` 为 **HeapObject**（实际地址 `+ 1`，因此合法堆指针满足 `(ptr & 7) == 1`）。
+  - 对 HeapObject 读写字段一律使用奇数偏移（`raw_offset - 1`）：对象头位于 `[obj, #-1]`，首个字段通常在 `[obj, #7]`，压缩 4 字节字段依次位于 `+0xb`、`+0xf`、`+0x13` 等处。
+- **64-bit 对象头（`[obj, #-1]`）**：
+  - **Bits `[31:12]`**：20 位 Class ID（`CID`），用 `ubfx wD, wS, #12, #20` 提取。
+  - **Bits `[11:8]`**：年轻代对象大小（以 16 字节为单位，`ubfx x11, tag, #8, #4; lsl #4`），常见如 `0x11c`（16 B）、`0x15c`（16 B 装箱 `Double`）、`0x21c`（32 B）、`0x31c`（48 B）、`0x41c`（64 B）、`0x51c`（80 B）、`0xe1c`/`0xf1c`（224/240 B）。
+- **常用固定 VM CID（仍须对照目标构建核验）**：
+  - `Mint`（61 / `0x3d`）：`[obj, #7]` 为 64 位非装箱整数；
+  - `Double`（62）：`[obj, #7]` 为 IEEE-754 双精度浮点；
+  - `bool`（63）：GDT 槽 `0x1f8`；
+  - `OneByteString`（94，须显式拒绝 `TwoByteString` 95）：`[obj, #7]` 为 Smi 长度，`[obj, #15]` 起为原始字节；
+  - `Function`（对象池常量）：入口 PC 位于 `[fn, #7]`。
+
+---
+
+## 2. 汇编桥接编写铁律
+
+1. **热路径零 C / JNI 调用**：
+   - 所有 `.S` 桥接严禁直接跳入 C/C++ 或 JNI（避免切换原生 `sp`、破坏 Dart 栈遍历或触发安全点死锁）。
+   - 控制面参数只通过**无锁原子标量**（`ldar`/`stlr`、单次 `ldaxr`/`stlxr` 认领 `revision`/`notified`，绝不自旋死等）或 **RCU 读固定**（`LDAXR`/`STLXR` 增减 `readers` + `DMB ISH` + `LDAR policy`）传递。
+2. **零屏障快退优先于一切原子 RMW**：
+   - 挂载在高频共享入口（如全局 `Object.==`）的桥接，入口先用 1 个溢出寄存器 + 无标志指令（`eor x16, x16, x30; cbnz`）过滤非目标调用方，**零内存屏障**直接尾跳原函数；字符串比对优先先查开关、再判尾字节差异、最后查前缀。
+3. **精细保留 `NZCV` 与死亡寄存器证明**：
+   - **不破坏标志位套路**：整数比较改用 `sub` + `cbz`/`cbnz`、`eor` + `cbnz`、`tbz`/`tbnz`；20 位 CID 常量比对可分解为多条逻辑立即数 `eor` + `cbnz`；浮点量化用 `fcvtzs` + `scvtf` 不改整数/浮点条件码。需保存标志位时用 `mrs`/`msr nzcv` 暂存至 `x15`。
+   - **尾跳寄存器（`br xR`）必须有静态死亡证明**：例如尾跳 `br x16` 或 `br x0` 仅在解析器明确证明目标跳转点的下一条原始指令无条件覆写该寄存器（如 `ldr x16, [x27, #...]` 或 `ldur w0, [x1, #0x1f]`）时才合法。
+   - **SIMD 寄存器仅存非根标量**：可借未跨调用的 `d17`/`d22–d26` 暂存标量标志或头字，**严禁**在任何跨安全点区间把托管对象指针藏入 SIMD 寄存器。
+4. **BTI 合规**：所有被间接分支（`br`/`blr`）落入的桥接入口均以 `hint #38`（`bti jc`，在无 BTI 的 ARMv8 上为 NOP）起头，并在汇编单元附带 `.note.gnu.property`。
+
+---
+
+## 3. TLAB 年轻代内联分配契约
+
+在汇编桥接中绕过重型分配桩构造小型包装对象（如 `IgnorePointer`、`TickerMode`、`Color`、`SizedBox`、`ValueKey` 等）时，必须严格遵守 Dart VM 的年轻代 bump 分配契约：
+
+1. **原子保留与严格压力判定**：
+   ```asm
+   ldp   x9, x10, [x26, #0x60]   // x9 = top, x10 = end
+   adds  x11, x9, #ARENA_BYTES   // 防地址回绕溢出
+   b.cs  .Lfallback
+   cmp   x11, x10
+   b.hs  .Lfallback              // 必须严格 new_top < end（== 也算压力！）
+   str   x11, [x26, #0x60]       // 提交后不可再回退或插入 safepoint
+   ```
+2. **压力回退零副作用**：进入 `.Lfallback` 前不得修改任何堆内存、`THR` 字段或 Dart 栈槽，原样走原始逻辑。
+3. **提交后全字节初始化（含 padding 与条件省略槽）**：
+   - 从 `x9` 到 `x11` 的每一个字（包括对齐填充和本次未启用的可选对象槽）都必须写入合法的对象头 Tag 或 `stp w22, w22`（规范 `null`），否则下一次堆线性扫描（Scavenger/Mark-Sweep）会读到残留脏字崩溃。
+   - 返回给 Dart 的对象指针必须打上堆标签 `add obj, raw_addr, #1`。
+4. **写屏障豁免边界**：
+   - 刚刚从 TLAB bump 分配、**尚未经历任何 Dart 函数调用或 safepoint** 的新对象必位于年轻代，对其写入压缩指针字段无需调用写屏障；
+   - 一旦该对象跨过任何可能触发 GC 晋升或重定位的 Dart 调用，后续**严禁**再向其无屏障写入新堆指针（只允许写入规范 `null`/`true`/`false` 或 Smi）。
+
+---
+
+## 4. 不伪造栈帧调用 Dart 函数与动态 `CompressedStackMaps` 验证
+
+**核心禁忌**：Dart GC 在 safepoint 沿 `x29`/`x30` 回溯调用栈时，按返回 PC 在快照 `InstructionsTable` 中查表解码 `CompressedStackMaps` 来定位每个栈槽是否包含待更新的对象指针。**在匿名桥接页中凭空 `bl` 调用 Dart 函数会导致返回 PC 查无栈图、GC 直接崩溃或漏更新移动后的对象。**
+
+### 4.1 合法的跨调用模式
+1. **复用原始已映射返回 PC**：
+   - 桥接用 `br`（而非 `bl`）跳入目标 Dart 函数，保持 `x30` 等于宿主代码段中一个**真实存在、已有合法 `CompressedStackMap`** 的原始返回 PC；待调用返回至该原始 PC 处的二次钩子后继续下一阶段。
+   - 多阶段回调若无额外状态需求，可直接复用返回值 `x0` 的类型差异（如 `null` vs 枚举 vs 规范 `bool`）区分阶段，做到零新增根槽。
+2. **借用既有活跃 GC 根槽保活新对象**：
+   - 若新分配的年轻对象必须跨越一次 Dart 调用（如先测量文本、再查询页面可见性/编辑态），**不能**把它放在栈图未标记为根的临时栈槽。
+   - 做法：把原槽里已有的活跃对象（例如 `String` 或 `List`）先暂存到新年轻对象的字段（如 `key`/`child`）中，再把新对象指针写入那个**已知被栈图标记为 GC 根的活跃槽位** `[x29, root_slot]`，使 GC 顺着根槽追踪并同步更新整个临时子图；调用返回后再取出原对象还原槽位并把临时借用的 `key` 字段重置为 `null`。
+3. **启动期动态解码 VM `InstructionsTable` 与 `CompressedStackMaps` 自证**：
+   - 解析器可直接读取 `libapp.so` 内存中 `_kDartIsolateSnapshotInstructions` 前后的快照头（magic `0xdcdcf5f5`、Dart 快照变长整数、`InstructionsTable` `[code_offset, stackmap_offset]` 对、ULEB128 编码的 `CompressedStackMaps` 全局/局部位图），在打补丁前动态验证目标返回 PC 的溢出槽数量与精确 GC 根位图（例如确认某预留槽在当前 PC 确实未被使用，仅存放 Smi 令牌）。
+
+---
+
+## 5. 多钩子协同与已实证 Dart AOT 典型坑
+
+1. **同库补丁顺序碰撞（Prepare 与 Patch 必须分离）**：
+   - 若 Dock 或最近任务钩子先于 Monet 改写了 `libapp.so` 中的共用方法（如 `IconComposer.applyStyle`），后运行的 Monet 解析器会因字节已被改动而拒接。
+   - 规范：对同一 `.so` 拆成「阶段 1：原始只读镜像上共享 `Arm64DartEntryIndex` 完成全部模块 `Prepare` 发现」→「阶段 2：按稳定顺序落盘各模块补丁，写前再次校验 `expected` 字节」。
+2. **共享未克隆缓存对象导致的 `RawImage` 生命周期崩溃**：
+   - 当 OEM 图标缓存在淘汰或刷新时直接对共享 `ui.Image` 调用 `dispose()`、且 `State.dispose` 被优化为空操作时，重建 `RawImage.updateRenderObject → Image.clone` 会因 `disposed == true` 抛异常。
+   - 最小安全修法在叶节点 `Image.clone` 入口拦截：精确核对调用方返回 PC、`x29 - frame_size == original x15`、`x1` 已释放但同帧 `RenderImage` 仍持有未释放且底层 engine 句柄完全一致的活包装器时，才将 `x1` 重定向到该活包装器并尾跳原 `Image.clone`；零堆变异、零泄漏、不伪造首次挂载图像。
+3. **离屏渲染/Ticker 泄漏与编辑态拖拽冲突**：
+   - 给桌面标签加长文本滚动（`Marquee`）或离屏卡片挂钩时，缓存页的隐藏 Ticker 可烧掉 >95% 单核 CPU；用 `TickerMode` 依页面可见性暂停离屏 Ticker，但须同时判断编辑态（拖拽跨页期间保持激活，避免落位动画卡死）。
+4. **对象尺寸漂移防越界写入**：
+   - 不可假设两个相似 Widget 的对象头大小恒定（例如 `ClipRRect` 在新版本扩至 `0x31c` 48 B，而 `ClipRSuperellipse` 仍为 `0x21c` 32 B；若盲目替换分配器，后续初始化存储将写穿对象末尾破坏相邻堆对象）。必须在解析器中显式核验尺寸标签与字段偏移配对（如 `RenderImage` `0xe1c + 0x63` vs `0xf1c + 0x6f`），不匹配即关闭对应替换。
+5. **编译器寄存器互换、内联偏移与负收益回滚**：
+   - 小版本升级常出现寄存器分配互换（如 `x1` ↔ `x4`）或微小 getter 被内联进调用方，解析器应通过结构验证提取真实寄存器编号/槽偏移传给桥接配置，而不是硬编码。
+   - 任何性能向钩子必须以成对真机 A/B 指标验收：曾实测在 `RawImage.updateRenderObject` 中跳过克隆直接复用 `RenderImage` 句柄反而让 4 组 A/B 中 3 组的 late presents 恶化（111 → 138），**发现负收益须果断回滚并留档原因**。

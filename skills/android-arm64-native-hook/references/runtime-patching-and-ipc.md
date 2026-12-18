@@ -1,0 +1,128 @@
+# 原生入口加固、四层 Patch 引擎、Rust/C++ 钩子与热重载安全 IPC
+
+本手册沉淀 Android `arm64-v8a` 环境下 `libxposed` / LSPosed 原生钩子的运行时基础设施：构建加固、安全 ELF 遍历、四层写码引擎、剥离版 Rust/C++ `.so` 适配以及跨 SELinux 与 API 102 Java 热重载的通信架构。
+
+---
+
+## 1. 模块入口、编译加固与 Spawner 进程隔离
+
+### 1.1 最小导出与链接加固
+- `META-INF/xposed/native_init.list` 声明原生 `.so` 文件名（例如 `libfoo_lsp.so`）；切勿把无 `native_init` 导出的普通 JNI 分析库（如 `libdexkit.so`）写入此文件。
+- 版本脚本 `exports.map` 仅导出 `native_init`，其余全部隐藏，避免与宿主或其它模块符号冲突：
+  ```text
+  {
+    global:
+      native_init;
+    local:
+      *;
+  };
+  ```
+- 推荐 NDK / CMake 编译与链接基线（`arm64-v8a`，C++17，关闭扩展与非必要运行时）：
+  - 编译：`-fno-exceptions -fno-rtti -fno-threadsafe-statics -fvisibility=hidden -fvisibility-inlines-hidden -ffunction-sections -fdata-sections -mbranch-protection=standard -Wall -Wextra -Werror`
+  - 链接：`-Wl,--version-script=exports.map -Wl,--gc-sections -Wl,--no-undefined -Wl,-z,relro -Wl,-z,now`
+  - 仅链接必要系统库（如 `log dl binder_ndk android`），不引入重型 C++ STL 或第三方 Hook 引擎。
+
+### 1.2 进程门控与 ART-less Spawner 生存规则
+- `native_init(const NativeAPIEntries* entries)` 入口必须先校验 `entries && entries->hookFunc && entries->unhookFunc`，再通过 `/proc/self/cmdline`（目标包名）或 `readlink("/proc/self/exe")`（如 `/system_ext/bin/hyos_spawner`）严格放行目标进程，其它进程直接返回 `nullptr`。
+- **绝不在 Spawner 阶段起任何后台线程**：IPC 工作线程、延迟释放线程与线程优先级策略必须推迟到进程完成特化（`argv[0]` 已变为目标包名）后再启动。
+- **子进程隔离与 `fork` 锁安全**：
+  - 在 Spawner 中装入共享 Rust/C++ `.so` 的钩子会被 `fork` 继承到所有非目标子进程；钩子执行体必须按实时 `getpid() == authorized_pid` 或 `/proc/self/cmdline` 校验归属，且**绝不在 `argv[0]` 特化完成前缓存否定结果**。
+  - 跨 `fork` 存活的全局互斥锁/缓存表必须注册 `pthread_atfork(BeforeFork, AfterFork, AfterFork)`，避免子进程继承已锁定互斥量导致死锁。
+- **回填已加载库必须用 `RTLD_NOW | RTLD_NOLOAD`**：在 `native_init` 中探测已提前映射的库时严禁触发二次加载，并辅以 `dl_iterate_phdr` 跨越 linker namespace 盲区；若关键动态语言镜像（如 `libapp.so`）在 `native_init` 时已映射并可能处于运行态，必须标记 `fresh_load = false`，跳过所有非原子多指令改写，仅保留只读状态上报。
+- **多桌面单包绑定与无重启迭代部署红线**：若模块同时支持多个原生桌面（如 `com.miui.home` 与国际版 POCO `com.mi.android.globallauncher`），在 `META-INF` 中显式声明支持列表，每代进程按 system user 的真实 `HOME` 组件**唯一绑定**当前包名（绝不把两包身份混信）；真机迭代更新原生库严禁 `setprop`、严禁单独推送 `.so`，应通过完整 APK 安装（可回滚）→ 证明 Java 宿主 API 102 热重载不重启 → 仅替换 `USER=root && PPID=1 && exe=/system_ext/bin/hyos_spawner` 的唯一 spawner → 校验新桌面子进程父 PID、当前 APK inode、双向认证握手与零新增 tombstone。
+
+---
+
+## 2. 安全 ELF、`PT_LOAD` 与 `/proc/self/maps` 校验
+
+真实事故教训（LSPosed 7949 在 ART-less `hyos_spawner` 中因缺少 `libart.so` 触发 ELF phdr 遍历越过最后 `PT_LOAD` 导致连续 17 次 `SIGSEGV`）证明：**任何解析运行时 ELF 的代码都必须把宿主映射视为不可信输入**。
+
+1. **单遍镜像验证快照（`VerifiedDartImage` 模式）**：
+   - 同一次目标库加载仅执行一次 `dl_iterate_phdr`、一次 `/proc/self/maps` 校验、至多一次 backing-file SHA-256 计算，供全部解析器复用。
+   - 限制 `dlpi_phnum`（如 `<= 64/128`）、总跨度（如 `<= 128 MiB`）与段数（`<= 16`），所有地址/长度加法前显式做溢出检查；`PT_LOAD` 区间须不相交、页对齐、无 `W+X`；遇未知 `PT_GNU_PROPERTY`（`0x6474e553`）在涉及自定义跳板时可按策略 fail-closed 拒绝，防止硬件 BTI/PAC 契约静默变化。
+2. **`/proc/self/maps` 整行排空红线**：
+   - 使用定长缓冲区 `fgets` 解析 `/proc/self/maps` 时，遇到未以 `\n` 结尾的超长路径行，**必须循环排空至行尾或 EOF**，否则剩余尾部碎片会被当成下一条合法映射解析。
+3. **线上虚拟地址 vs 离线文件偏移换算红线**：
+   - 进程内（`dl_iterate_phdr`）映射地址为 `dlpi_addr + p_vaddr`；`PT_DYNAMIC` 中 `d_ptr` 需兼容相对 `p_vaddr` 与已被 linker 重定位后的绝对指针两种形式。
+   - 离线主机分析/测试读取磁盘 ELF 时，虚拟地址到文件字节偏移必须按段计算 `p_offset + (vaddr - p_vaddr)`（许多 OEM `.so` 的 `.text` 存在非零 `p_vaddr - p_offset`，如 `0x4000`，直接拿文件偏移当 RVA 会引发假失败或错位）。
+   - 计算已打包在 APK 中未压缩 `.so`（`path.apk!/lib/arm64-v8a/foo.so`）的磁盘 SHA-256 时，可直接解析 ZIP 本地头偏移并 `mmap(PROT_READ)` 哈希，避免整包解压。
+
+---
+
+## 3. 四层 Patch 引擎实现与回滚契约
+
+### 3.1 `MADV_DONTNEED` 保护盾（所有改写的前置门槛）
+- 文件映射的代码页经 `mprotect(PROT_WRITE)` 写码后变成私有 CoW 页。若宿主引擎（如 Flutter/OEM runtime）对其所在区间调用 `madvise(addr, len, MADV_DONTNEED)`，内核会丢弃私有页，下次访问直接从磁盘重新缺页加载原始未打补丁字节，导致 Hook 静默失效甚至跳板半残崩溃。
+- **标准防御实现**：
+  1. 在安装任何 PLT/Inline/4B/16B 补丁前，先在运行时库（如 `libhyper_os_flutter.so`）的 `.rela.plt` 与 `.rela.dyn` 中收集全部 `madvise` 槽位（`R_AARCH64_JUMP_SLOT` + `R_AARCH64_GLOB_DAT`）。
+  2. 为每个槽位分配独立模板函数 `GuardedMadviseSlot<0..N-1>`，把该槽原本的函数指针（可能是上游另一模块的钩子，而非裸 `libc::madvise`）存入槽位专属备份，**完整维系多模块 GOT 链**（无论另一模块采用直接 GOT 覆写还是 `lsplt::RegisterHook`，双向加载顺序均可串行保护各自受护页）。
+  3. 维护充足上限的无锁/自旋保护页数组（如 256 页，避免多特性 Dart 钩子跨 50+ 页时临近上限）及 `[min_page, max_page]` 包围盒，满容时必须输出 `ANDROID_LOG_ERROR` 而非静默失败：快速路径先检查 `advice == MADV_DONTNEED`、`count > 0` 与区间相交，不命中零扫描直透 `original`；命中时把原区间沿受保护页切分为若干未保护子段分别透传（始终用运行时 `sysconf(_SC_PAGESIZE)` 兼容 4K/16K 页）。
+  4. **时序红线**：任何写码动作（包括调用 `entries->hookFunc` 覆写 `[target, target+31]` 的 1–2 个页）都必须在**实际写码之前**将涉及页加入保护表，消除并发 `MADV_DONTNEED` 竞态。
+
+### 3.2 进程内 ELF PLT/GOT 钩子
+- 通过 `dl_iterate_phdr` 解析 `DT_SYMTAB`/`DT_STRTAB`/`DT_HASH`/`DT_GNU_HASH`/`DT_JMPREL`/`DT_RELA` 定位目标符号的所有重定位槽。
+- 在统一写码互斥锁下：先注册 GOT 所在页至 `madvise` 保护表 → **先发布 `original` 函数指针** → 临时加 `PROT_WRITE` → `__atomic_store_n(slot, replacement, __ATOMIC_RELEASE)` → 恢复原页权限；任一槽失败时回滚已写槽。
+
+### 3.3 框架 Inline Hook（`NativeAPIEntries::hookFunc`）的并发发布安全
+- 调用前确认 `madvise` 保护已启用，且目标 `[target, target+31]` 覆盖页已预注册；`hookFunc` 返回后立即校验 `*original != nullptr`（为空须立刻 `unhookFunc`）。
+- **并发入口竞态防护**：`hookFunc` 刚写完跳板到调用方把返回值写入全局 `g_original` 之间存在极窄时间窗，热路径并发线程可能立刻冲入替换函数。替换函数在读到 `g_original == nullptr` 时用短循环 `sched_yield()` 等待原子发布；若 `hookFunc` 失败或提前退出，必须把**未打补丁的原函数入口地址**发布进 `g_original` 唤醒等待者，杜绝永久活锁。
+
+### 3.4 原子 4 字节近跳与近邻 `±128 MiB` RX 桥接页
+- AArch64 直接分支 `B`（`0x14000000`）/ `BL`（`0x94000000`）覆盖 `[-0x8000000, +0x8000000)`。
+- 在目标站点周围按 `±16 MiB .. ±112 MiB` 步进探测 `mmap(hint, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)`，写入模板代码与紧邻配置常量 → `__builtin___clear_cache` → `mprotect(PROT_READ | PROT_EXEC)` 封页（绝不留 `W+X`）。
+- 写目标指令前校验当前页 `PROT_EXEC`、注册 `madvise` 保护、确认当前字等于 `expected`（若已等于 `replacement` 幂等返回）→ `mprotect(prot | PROT_WRITE)` → `__atomic_store_n(target, replacement, __ATOMIC_RELEASE)` → `__builtin___clear_cache` → 恢复原权限（失败时回写 `expected` + 清缓存）。
+
+### 3.5 精确 16 字节绝对跳转（`PatchArm64Tail16`）
+- 指令模板：`LDR x0/x16, [PC, #8]; BR x0/x16; .quad bridge_addr`（按位点死亡寄存器选 `x0` 或 `x16`，避免误伤活跃寄存器）。
+- 硬约束清单：
+  1. 强制要求 `fresh_image == true`（16 字节 `memcpy` 非原子，严禁在运行中线程可触达时打入）。
+  2. 对 `expected[4]` 实施按类型硬编码指令白名单校验，并在 `mprotect` 前后各做一次 `memcmp(target, expected, 16)`。
+  3. 计算起止两页（可能跨 4K/16K/64K 页边界），校验均为 `PROT_READ | PROT_EXEC` 并注册保护表。
+  4. **临时加写权保留 `PROT_EXEC`**（`protections[i] | PROT_WRITE`）：即使恢复只读失败，活跃代码页也不会变成不可执行而诱发全局崩溃。
+  5. 若写码发布后权限恢复失败，先重新加写权尝试回滚原 16 字节 + `__builtin___clear_cache`；无论回滚成败，**绝不 `munmap` 已暴露给目标指令的桥接页**（策略开关保持关闭即可永久安全透传）。
+
+---
+
+## 4. 剥离版 C++/Rust `.so` 钩子实战范式
+
+剥离后的 Rust/C++ 库没有内部函数符号，但保留了 libc 导入（`.dynsym`/`.rela.plt`）与 `.rodata` 日志/接口常量，适合以下三种稳健定位与运行时范式：
+
+1. **`.rodata` 唯一字符串 → `ADRP+ADD` 逆推 + 结构体偏移提取**：
+   - 在只读段定位唯一日志/Binder 接口字符串，扫描代码段中 `ADRP` + lookahead `<= 4` 条指令内的 `ADD` 唯一引用，向后追溯标准函数序言，并直接从指令流解码目标 Rust `ArcInner`/原子标记/互斥量偏移与 `anyhow::Error` `vtable[0]` 析构 ABI（零硬编码结构体偏移）。
+2. **PLT 锚点 + 抗 LLVM Outliner 的有界静态 CFG 安全验证器**：
+   - 例如定位 Rust `Arc<Shared>::drop_slow`：先校验 `PT_DYNAMIC` 中 `libc.so` 的 `free` `R_AARCH64_JUMP_SLOT` 对应的 `ADRP+LDR+ADD+BR` PLT 桩，再对候选析构函数执行有界工作表 CFG 验证（`<= 1024` 指令、可达 `free@PLT`、含原子 RMW 与 `RET`、严格指令白名单**禁止** `ADR`/`ADRP`/字面量加载/MTE/间接调用）；对结构体字段顺序变化（如 `rustc` 重排 `kReaderFirst` vs `kSharedFirst`）与 LLVM Machine Outliner 抽出的 2 字辅助函数通过 `StepOrHelper` 动态兼容。
+3. **重型 Rust 对象的安全共享与异步延迟释放**：
+   - **只读共享缓存**：对只读系统主题归档共享不可变 `Arc<Shared>`，限定白名单只读目录并拒绝已 unlink 文件（`st_nlink == 0` / `" (deleted)"`）；缓存命中路径仅做 `fstat` 比对 `(st_dev, st_ino, st_size, mtime)` 跳过 `readlink`；手动释放严格遵循 Rust `Arc::drop` 内存序（Release 递减计数，归零后加 Acquire 栅栏再调 `drop_slow`）。
+   - **无锁 MPSC 延迟析构环**：把原本在 UI 线程同步执行的纯元数据析构卸载至单个 detached 后台线程，生产者仅做一次 `compare_exchange_strong` 预留槽位（零锁、零分配、零自旋），通过信号量配额保序；加入**反递归判定**（`pthread_equal(worker, pthread_self())` 直接同步回退）；后台线程采用滞回式动态 `nice`（如默认 `nice 10`，积压 `>= 32` 提至 `0`，降至 `<= 8` 恢复 `10`，并经 `getpriority` 验真，异常即永久停用调优）。
+4. **受控线程优先级治理与可取消退避自愈**：
+   - 通过 PLT 钩子拦截 `setpriority`，仅对显式白名单后台 worker 线程名（如 `maml-async-*`、`*-frb-pool`）将激进的 `nice -20` 钳位至 `0`（严禁误伤 UI/Raster/RenderThread），并用定长跟踪表 + `busy`/`generation` 纪元与条件变量确保策略关闭或租约过期时无竞态恢复原始 `nice`。
+   - 对 Binder 断连自愈钩子用 `thread_local bool` 防重入、对非 UI 线程做短切片轮询等待（如 15 ms 切片），并按周期节流触发重连。
+
+---
+
+## 5. 跨 SELinux 与 API 102 热重载的安全 IPC
+
+Android SELinux 策略禁止 `system_server` 与应用进程直接监听或连接 Unix domain socket，且 `libxposed` API 102 热重载仅替换 `system_server` 中的 Java 代码、**不会替换或重启常驻原生 `.so` 宿主**。
+
+### 5.1 Binder 传递 `socketpair` + 双向零信任认证
+1. **建立通道**：原生工作线程通过 `libbinder_ndk.so`（`RTLD_NOW | RTLD_NOLOAD`）获取系统服务（如 `package`），发送私约定 Binder 事务请求 socket FD；Java 侧 Broker 校验同步标志、`Binder.getCallingUid()/Pid()` 并在 `ParcelFileDescriptor.createSocketPair()` **前后两次**复核目标前台进程 UID 与 `/proc` 身份。
+2. **对端验身**：原生端拿到 FD 后必须校验 `SO_PEERCRED`（`uid == 1000`）与 `SO_PEERSEC`（如 `"u:r:system_server:s0"`），任意不符立即关 FD 拒绝通信。
+3. **无信号安全 I/O**：所有 `send`/`recv` 使用 `MSG_NOSIGNAL | MSG_DONTWAIT` 杜绝 `SIGPIPE`，`poll`/`recv`/`send`/`sem_wait` 一律包裹 `EINTR` 重试循环，模块不安装任何进程级 signal handler。
+
+### 5.2 能力位图、`CLOCK_BOOTTIME` 独立租约与热重载无缝续连
+- **帧协议与持久保活**：握手 Greeting 携带进程 PID、协议版本与 **能力位图**（仅在每项能力全部解析校验并写码成功后才 release 置位）；支持持久通道与轻量能力确认帧（如 24 B `PING` 帧），避免常规状态查询反复拆建 Binder 通道；若后续晚加载的 `.so` 改变了能力位图，在 ACK 后主动关链触发重握广播新能力。
+- **独立 `CLOCK_BOOTTIME` 租约**：每项功能拥有独立租约（如 45 s），以包含休眠时间的 `CLOCK_BOOTTIME` 计时；超时自动归零关闭策略，防止 `system_server` 异常或模块停用后宿主永久停留在旧策略。
+- **Java 热重载无缝交接**：
+  - 旧代 Java 退场时调用 Broker `stop()`，通过 `Os.shutdown(fd, SHUT_RDWR)` 唤醒阻塞读写、关闭持有的所有 `socketpair`，对交接期的新请求返回明确状态码（如 `STATUS_BUSY` / `STATUS_INACTIVE`）。
+  - 原生工作线程侦测断连后关闭旧 FD，按有界退避重试（遇 `STATUS_BUSY` 立即重置为最小退避如 250 ms，上限 1000 ms），退避期间继续执行租约到期检查，并在新代 Java Broker 就绪后自动重连恢复，**全程无需重启原生宿主进程**。
+
+### 5.3 热路径零分配、RCU 与日志限频
+- **可变长策略 RCU 读固定**：读者通过 `LDAXR`/`STLXR` 递增活跃读者计数（带 `UINT32_MAX` 饱和检查 + `CLREX`）→ `DMB ISH` → `LDAR` 读不可变快照指针 → 读完后递减；写者预分配新快照（及到期回退快照）→ `__atomic_exchange_n(..., __ATOMIC_SEQ_CST)` + 全栅栏 → 旧快照挂入定长退役链表（上限如 4 个），待 `readers == 0` 惰性回收。
+- **诊断日志限频**：高频路径（`madvise` 护页、ZIP 共享命中、图像恢复、IPC 错误）须按前几次 + 2 的幂抽样（如 `hit <= 4 || (hit & 255) == 0`）、时间窗节流（`>= 1 s`）或状态跃迁去重输出，避免刷爆 logd。
+
+### 5.4 Dart 汇编零 C 唤醒、活跃观察者排空与 `A → B → A` 发布一致性
+当 Dart 汇编观察者需要向原生后台发布线程推送异步状态事件（而非被动等策略轮询）时，须守住以下四项并发边界：
+1. **无 C/JNI 直写 `eventfd` 唤醒**：后台发布线程创建 `eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)`，**仅在 `pthread_create` 成功后**才 `__atomic_store_n(&g_event_fd, fd, __ATOMIC_RELEASE)`（避免创建失败关闭 fd 后被复用遭汇编误写）；Dart 汇编侧通过 `ldar` 读取 fd、若非负则直接 `mov x8, #64; svc #0`（`SYS_write` 8 字节）唤醒阻塞中的发布线程。`fork` 后子进程第一时间关闭继承 fd、重置所有观测状态，并用 `max(inherited + 1, CLOCK_BOOTTIME_ns)` 单调推进 `owner_epoch`。
+2. **双原子活跃观察者排空（卸载/重映射修复前必做）**：每条汇编观察者入口用 `ldaxr`/`stlxr` 递增 `active_count` 后再 `ldar` 读 `retiring`（非零即直跳出口并递减）；执行 `RemoveInlineHook` 或补丁重映射修复前，先置 `retiring = 1` 并推进 `owner_epoch` 失效旧观测，循环等待全部 `active_count == 0` 且隔 `1 ms` 二次确认静默后才允许改写或卸载，超时则延迟修复绝不硬拆。
+3. **`A → B → A` 状态回执记录实发值**：异步发布完成后，`RecordPublication` 必须写入**本次实际发送的 `(state, generation, owner_epoch)` 快照**，绝不可把发送完毕瞬间已变化的当前实时值记作“已送达”，否则发送 `B` 期间状态切回 `A` 会被误认为已同步而永久丢失修正广播。
+4. **轻量按需重映射自检**：可在低频用户输入边界检查关键补丁页是否被意外还原，检测到重映射时先失效旧 `owner_epoch`、完成上述双静默排空后再重装，避免盲目高频轮询 `/proc/self/maps`。
