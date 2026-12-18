@@ -26,3 +26,8 @@ description: Upgrade a Gradle Android or Compose Multiplatform project to the la
 Use the [verification reference](references/verification.md) for concrete commands and recurring UI checks. When the upgrade changes Glass chrome, overlays, or adaptive page behavior, pair with `$miuix-os4-adaptation` if available. Give it the selected SHA and the affected app call sites so its integration decisions use the same source baseline. This skill covers publication, dependency selection, and source-range review. Keep project-specific fixes and paths in the project's own notes.
 
 Consult the [Mishka reference skill](../miuix-glass-mishka-reference/SKILL.md) when a real application's Glass migration can clarify a changed call site. Compare its guide revision with the selected MIUIX and Compose versions. Use the published library source and sample at the selected SHA to establish defaults and available APIs.
+
+For selectable navigation chrome, compare every style against the same shared
+pager contract. A temporary crossfade can hide an intermediate-page defect while
+changing the expected motion. Inspect the transition frames and the settled page
+for compact and expanded layouts before choosing a different animation model.
