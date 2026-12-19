@@ -6,20 +6,21 @@ Shared agent skills maintained as a single source of truth for Android, HyperOS,
 
 | Skill | Scope |
 | --- | --- |
-| [`android-arm64-native-hook`](skills/android-arm64-native-hook/) | ARM64 native hooks in Xposed/LSPosed modules: `native_init`, near-`mmap` detours, stripped C++/Rust `.so` hooks, Flutter/Dart AOT `libapp.so` bridges, and Binder `socketpair` IPC across API 102 reloads. |
+| [`android-arm64-native-hook`](skills/android-arm64-native-hook/) | ARM64 native hooks in Xposed/LSPosed modules: `native_init`, near-`mmap` detours, stripped C++/Rust `.so` hooks, unified Phone/Pad Flutter/Dart AOT `libapp.so` bridges, and Binder `socketpair` IPC across API 102 reloads. |
 | [`android-file-uri-engineering`](skills/android-file-uri-engineering/) | Android file, URI, `ContentProvider`, `MediaStore`, `FileProvider`, clipboard/share staging, single-FD `ImageDecoder`, cache sweeping, and large-file zero-copy/streaming (`SeekableByteChannel`, `ProxyFileDescriptorCallback`, HTTP Range + strong `ETag`) patterns. |
 | [`dexkit-android-xposed`](skills/dexkit-android-xposed/) | LuckyPray DexKit (`org.luckypray:dexkit`) in Android/Xposed modules: `:resolver` isolation, caching, FlatBuffers/hot-reload leak fixes, query optimization, and LGPL 3.0 compliance notes. |
-| [`libxposed-api102-hotreload`](skills/libxposed-api102-hotreload/) | `libxposed` API 102 `autoHotReload`: lifecycle contracts, hook retirement, ClassLoader/DEX leak triage, and `RemotePreferences` reload diagnostics. |
-| [`miuix-os4-adaptation`](skills/miuix-os4-adaptation/) | HyperOS 4 Glass interface adaptation for Android / Compose Multiplatform using MIUIX: backdrop sampling, chrome/overlays, and responsive settings/status layouts. |
-| [`miuix-snapshot-migration`](skills/miuix-snapshot-migration/) | Upgrading Gradle Android / CMP projects to newer `compose-miuix-ui` MIUIX snapshots: commit-range audits, Glass migration, and workaround retirement. |
+| [`libxposed-api102-hotreload`](skills/libxposed-api102-hotreload/) | `libxposed` API 102 `autoHotReload`: lifecycle contracts, hook retirement, ClassLoader/DEX leak triage (including `FileObserver` multiplexing), and `RemotePreferences` reload diagnostics. |
+| [`miuix-os4-adaptation`](skills/miuix-os4-adaptation/) | HyperOS 4 Glass interface adaptation for Android / Compose Multiplatform using MIUIX: backdrop sampling, chrome/overlays, shared pager transitions across chrome styles, adaptive sheets, and responsive settings/status layouts. |
+| [`miuix-snapshot-migration`](skills/miuix-snapshot-migration/) | Upgrading Gradle Android / CMP projects to newer `compose-miuix-ui` MIUIX snapshots: commit-range audits, Glass migration, shared pager transition verification, and workaround retirement. |
 | [`xiaomi-super-island-research`](skills/xiaomi-super-island-research/) | HyperOS / Xiaomi Super Island and Focus Notification research: official Web/PDF template cross-references, `miui.focus.*` protocol lookup, and APK-example boundaries. |
 
 ## Repository Layout
 
 ```text
 KeiSkills/
+├── LICENSE
 ├── scripts/
-│   └── sync-to-magpie.sh   # Copy skills/* to Magpie library and run `magpie library sync`
+│   └── sync-to-magpie.sh   # Offline / local-preview fallback copy script
 └── skills/
     ├── android-arm64-native-hook/
     ├── android-file-uri-engineering/
@@ -32,38 +33,53 @@ KeiSkills/
 
 ## Usage & Sync
 
-### Option 1: Update via Magpie from GitHub (Recommended)
+### Option 1: Install & Update via Magpie from GitHub (Recommended)
 
-Once skills from `hosizoraru/KeiSkills` are tracked in Magpie, pull the latest published changes directly from GitHub:
+1. Open Magpie's **Library** page and add skills from `hosizoraru/KeiSkills` (select the agents you want to receive them).
+2. Whenever this repository is updated, pull the latest published commits directly from GitHub:
 
 ```bash
 magpie library skill update
 ```
 
-### Option 2: Local Copy Fallback (`scripts/sync-to-magpie.sh`)
+To update a single skill:
 
-For offline environments or previewing uncommitted local edits before pushing to GitHub, copy all skills into your local Magpie skills library and distribute them to configured agents:
+```bash
+magpie library skill update <skill-name>
+```
+
+> **Note:** `magpie library skill update` skips skills whose local library folder was edited by hand (to protect local modifications). If you previously ran the local copy script or edited a skill inside `~/.config/magpie/library/skills/`, pass `--replace-edits` to overwrite it from GitHub, or keep using GitHub-managed updates only.
+
+### Option 2: Direct Copy (No Magpie)
+
+Copy any folder under `skills/` directly into your project's `.agents/skills/` (or your agent's global skills directory). Treat that copy as a **read-only snapshot** and re-copy when pulling updates.
+
+### Option 3: Local Copy Fallback (`scripts/sync-to-magpie.sh`)
+
+Only for **offline environments** or **previewing uncommitted local edits** before pushing to GitHub:
 
 ```bash
 ./scripts/sync-to-magpie.sh
 ```
-
-> **Note:** Copying locally overwrites the Magpie library folders directly and does not record a GitHub commit hash. Prefer **Option 1** (`git push` + `magpie library skill update`) for normal updates.
 
 Supported environment overrides:
 
 - `MAGPIE_SKILLS_DIR`: target Magpie skills directory (default: `~/.config/magpie/library/skills`)
 - `MAGPIE_SKILL_AGENTS`: comma-separated agent targets (default: `agy,antigravity,claude,codex`)
 
-### Option 3: Direct Copy
+> **Warning:** This script deletes and replaces (`rm -rf` + `cp -R`) each matching folder inside `MAGPIE_SKILLS_DIR` and does not record a GitHub commit hash. For normal updates, use **Option 1** (`git push` → `magpie library skill update`).
 
-Copy any folder under `skills/` directly into your project's `.agents/skills/` (or your agent's global skills directory).
+## Important Caveats
 
-## Workflow (Single Source of Truth)
+- **Verify against your target project:** These skills encode battle-tested rules for specific HyperOS, MIUIX, `libxposed` API 102, and DexKit versions. Always double-check against your actually resolved dependencies, upstream source, and device behavior before applying a pattern.
+- **Avoid dual-editing:** Never edit synced copies inside `~/.gemini/config/skills/`, `~/.codex/skills/`, or consumer repos' `.agents/skills/` directly—changes will drift or be overwritten on the next sync.
+- **License boundaries:** This repository is licensed under Apache-2.0, while some referenced upstream projects use different licenses (for example, DexKit native `Core/` is LGPL-3.0 and `InstallerX-Revived` is GPL-3.0). Check license compatibility before reusing upstream code.
 
-1. Edit and commit skill updates **only** in this repository under `skills/`.
-2. Push changes to GitHub (`git push`), then run `magpie library skill update` so Magpie pulls from `hosizoraru/KeiSkills` and updates your local agents cleanly.
-3. For consumer repositories that bundle skills for Fork/PR contributors (such as `KeiHome`), copy updated folders from `skills/` into the target repo's `.agents/skills/` as a one-way snapshot rather than editing both places.
+## Maintenance Workflow (Single Source of Truth)
+
+1. Edit and commit skill updates **only** in this repository under `skills/`. Keep files free of local machine paths (e.g. `/Users/...`) and personal emails.
+2. Push changes to GitHub (`git push origin main`), then run `magpie library skill update` so Magpie pulls from `hosizoraru/KeiSkills` and updates your local agents cleanly.
+3. For consumer repositories that bundle skills for Fork/PR contributors (such as `KeiHome`), copy updated folders one-way from `skills/` into the target repo's `.agents/skills/` rather than editing both places.
 
 ## Scope & Attribution
 
