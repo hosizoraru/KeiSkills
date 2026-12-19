@@ -88,21 +88,32 @@ Dart AOT 不遵循普通 C/C++ 的 AAPCS64 调用约定，以下寄存器具有�
    - 做法：把原槽里已有的活跃对象（例如 `String` 或 `List`）先暂存到新年轻对象的字段（如 `key`/`child`）中，再把新对象指针写入那个**已知被栈图标记为 GC 根的活跃槽位** `[x29, root_slot]`，使 GC 顺着根槽追踪并同步更新整个临时子图；调用返回后再取出原对象还原槽位并把临时借用的 `key` 字段重置为 `null`。
 3. **启动期动态解码 VM `InstructionsTable` 与 `CompressedStackMaps` 自证**：
    - 解析器可直接读取 `libapp.so` 内存中 `_kDartIsolateSnapshotInstructions` 前后的快照头（magic `0xdcdcf5f5`、Dart 快照变长整数、`InstructionsTable` `[code_offset, stackmap_offset]` 对、ULEB128 编码的 `CompressedStackMaps` 全局/局部位图），在打补丁前动态验证目标返回 PC 的溢出槽数量与精确 GC 根位图（例如确认某预留槽在当前 PC 确实未被使用，仅存放 Smi 令牌）。
+4. **无重启实时切换：GC 安全的尾声尾调用（Epilogue Tail-Call）同步**：
+   - 当 Dart 控制器把形态/布局缓存到状态字段（如 `RecentsLayoutType`），需要在不重启进程的前提下于下次进入时触发 Dart 刷新方法（如 `refreshLayoutType(this)`）时，**严禁在函数体中部发起调用**。
+   - 正确范式：钩住若干 `void` 控制器入口函数的**尾声**（无帧叶函数替换 `ret` 时 `x1` 仍为 `this`；有帧函数替换 `mov x15, x29` 且 `[x29, #-8]` 保存 `this`）。快速路径仅用 3 条指令比对 `ldar(revision) == ldar(applied)`；仅当版本变化时 `stlr(applied, rev)`，恢复 `x1 = this`，**先完整弹出当前帧（`mov x15, x29; ldp x29, x30, [x15], #0x10`）**，再以直接 `B refreshMethod` 尾跳——使 `x29`/`x30` 100% 归属于真实的原始上层 Dart 调用方，天然满足 `CompressedStackMaps` 契约且零栈帧伪造。
 
 ---
 
-## 5. 多钩子协同与已实证 Dart AOT 典型坑
+## 5. 无重定位多槽桥接表、多形态外科门控与已实证 Dart AOT 典型坑
 
-1. **同库补丁顺序碰撞（Prepare 与 Patch 必须分离）**：
+1. **单页（`<= 4 KiB`）无重定位 `.rodata.<feature>` 统一槽表与写码期惰性保底**：
+   - 当单一特性需要改写 20–70+ 个分散的 `tbz`/`tbnz` 形态判定或直接 `bool` 存储位点时，切忌为每个位点手写独立汇编或分配多页。把统一 24 字节分支槽（安装时按位点动态写入 1 字门控 `cbnz w16, +8` 强制落空 / `cbnz w16, +12` 开启强制跳转 / **`cbz w16, +12` 关闭强制跳转**，再以 `(orig & 0xfff8001fu) | (2u << 5u)` 重定向原 `tbz`/`tbnz` 到 `+8` 并回填两条 `B`）与 24 字节 `bool` 写槽（`add x<rt>, x22, #0x20` + 原 `stur` + `B`）排入同一个无重定位 `.rodata.<feature>` 段（全部内部跳转指向本地 `.L` 标签），复制进单张 `±128 MiB` RX 匿名页即可装下 70+ 位点。
+   - **顺序写码期零副作用不变量**：逐位点落盘 4 字节 `B` 前必须保持 `enabled = 0` 且 `revision == applied`（使任意中途位点写失败时已打入的槽位 100% 透传原逻辑），仅在全部位点落盘成功后才 release 置位 `installed = 1`。
+2. **多形态统一 APK 的外科门控（严禁全局伪造 `isPad` / `DeviceType`）**：
+   - 当 OEM 将手机/折叠屏/平板桌面合并为字节完全一致的同一 APK 时，全局劫持 `DeviceConfig.isPad` 会破坏主屏网格、状态栏、旋屏与无关页面。应组合三层精准门控：
+     - **硬件形态特征守卫**：在原生侧按 `ro.build.characteristics` 的精确词元 `tablet` 区分真实平板与手机，对统一版平板放行共享钩子同时跳过手机专属钩子，并对旧版非统一平板以共享核心解析器结果 fail-closed 隔离；
+     - **调用方返回地址门控**：在共享 getter 中检查 `[x29, #8]`（有帧）或 `x30`（叶函数）是否精确等于目标工厂调用方的已解析返回 PC，仅放行该唯一调用点、其余全部调用方原样执行；
+     - **容器/作用域条件门控**：在手势命中（`_handleDown`/`_hitTestIconHot`/`_handlePanDown`）、Hero 标签、长按菜单宽度等共用路径中按 `container` Smi 范围（如仅 Dock `-101..-106`，排除桌面 `-100`）条件改写，并刻意保留边缘返回判定（如 `_isInEdgeGestureArea`）未挂钩以防破坏手机侧滑返回。
+3. **同库补丁顺序碰撞（Prepare 与 Patch 必须分离）**：
    - 若 Dock 或最近任务钩子先于 Monet 改写了 `libapp.so` 中的共用方法（如 `IconComposer.applyStyle`），后运行的 Monet 解析器会因字节已被改动而拒接。
    - 规范：对同一 `.so` 拆成「阶段 1：原始只读镜像上共享 `Arm64DartEntryIndex` 完成全部模块 `Prepare` 发现」→「阶段 2：按稳定顺序落盘各模块补丁，写前再次校验 `expected` 字节」。
-2. **共享未克隆缓存对象导致的 `RawImage` 生命周期崩溃**：
+4. **共享未克隆缓存对象导致的 `RawImage` 生命周期崩溃**：
    - 当 OEM 图标缓存在淘汰或刷新时直接对共享 `ui.Image` 调用 `dispose()`、且 `State.dispose` 被优化为空操作时，重建 `RawImage.updateRenderObject → Image.clone` 会因 `disposed == true` 抛异常。
    - 最小安全修法在叶节点 `Image.clone` 入口拦截：精确核对调用方返回 PC、`x29 - frame_size == original x15`、`x1` 已释放但同帧 `RenderImage` 仍持有未释放且底层 engine 句柄完全一致的活包装器时，才将 `x1` 重定向到该活包装器并尾跳原 `Image.clone`；零堆变异、零泄漏、不伪造首次挂载图像。
-3. **离屏渲染/Ticker 泄漏与编辑态拖拽冲突**：
+5. **离屏渲染/Ticker 泄漏与编辑态拖拽冲突**：
    - 给桌面标签加长文本滚动（`Marquee`）或离屏卡片挂钩时，缓存页的隐藏 Ticker 可烧掉 >95% 单核 CPU；用 `TickerMode` 依页面可见性暂停离屏 Ticker，但须同时判断编辑态（拖拽跨页期间保持激活，避免落位动画卡死）。
-4. **对象尺寸漂移防越界写入**：
+6. **对象尺寸漂移防越界写入**：
    - 不可假设两个相似 Widget 的对象头大小恒定（例如 `ClipRRect` 在新版本扩至 `0x31c` 48 B，而 `ClipRSuperellipse` 仍为 `0x21c` 32 B；若盲目替换分配器，后续初始化存储将写穿对象末尾破坏相邻堆对象）。必须在解析器中显式核验尺寸标签与字段偏移配对（如 `RenderImage` `0xe1c + 0x63` vs `0xf1c + 0x6f`），不匹配即关闭对应替换。
-5. **编译器寄存器互换、内联偏移与负收益回滚**：
+7. **编译器寄存器互换、内联偏移与负收益回滚**：
    - 小版本升级常出现寄存器分配互换（如 `x1` ↔ `x4`）或微小 getter 被内联进调用方，解析器应通过结构验证提取真实寄存器编号/槽偏移传给桥接配置，而不是硬编码。
    - 任何性能向钩子必须以成对真机 A/B 指标验收：曾实测在 `RawImage.updateRenderObject` 中跳过克隆直接复用 `RenderImage` 句柄反而让 4 组 A/B 中 3 组的 late presents 恶化（111 → 138），**发现负收益须果断回滚并留档原因**。

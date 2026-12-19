@@ -42,6 +42,8 @@
 - **`RetiringHandlerThread` 世代防逃逸**：在 `prepare()` 与 `stop()` 竞态时引入单调递增 `stopGeneration` 计数、跟踪所有待停线程集合并配 `interrupt()`，防止刚启动的子线程漏进排空等待。
 - **非 ABA 令牌 CAS（如 `BilibiliFooterRetirement`）**：切主线程清理不用 `FutureTask.get()` 长阻塞，改为每次尝试分配唯一 `Attempt` 对象做 CAS（`ACTIVE -> Attempt -> CLAIMED -> RETIRED`）；超时前若尚未 `CLAIMED`，立即把状态原子还原为 `ACTIVE`，迟到的主线程任务见令牌不符直接成为空操作。
 - **外部进程瞬时竞争与 Direct-Boot 解锁**：更新后模块 `ContentProvider` 可能短暂不可达（`Unknown authority`）或目标同伴进程同步热重载（`UnsupportedContract`），Client 侧保留有界指数退避重试（如 `500/1000/2000/4000ms`）；在 OTA 开机早期须检测 `UserManager.isUserUnlocked`，未解锁前跳过或延后跨进程状态发布。
+- **进程内 `FileObserver` 共享目录复用（防 inotify `wfd` 互相驱逐）**：Android `FileObserver.ObserverThread` 用进程全局 `HashMap<Integer, WeakReference>` 按 Linux inotify `wfd` 索引观察者；若同一宿主（如 `system_server`）内两个模块组件对同一规范目录各自 `new FileObserver().startWatching()`，后启动者会复用同一 `wfd` 覆盖事件掩码并**静默驱逐前者**，且对旧实例调 `stopWatching()` 会直接 `inotify_rm_watch` 误杀新观察者。必须在每代模块内按规范路径复用单一目录多路复用器（`SharedDirectoryObserver`）：合并订阅掩码；扩宽掩码重建时**务必先 `stop()` 旧 watch 再 `start()` 新 watch**；仅在最后一位订阅者退订或 `onHotReloading()` 退场时停止底层 watch。
+- **宿主 Compose 视图防重入 `disposeComposition()`（多模块换肤/主题共存）**：当挂钩的宿主 `AbstractComposeView` 可能被同伴模块或换肤广播异步重建时，严禁在 Compose 正在执行组合（`inComposition == true`）期间同步调用 `disposeComposition()`，否则易触发 `IllegalStateException` 或跳漏观察回调。遇到组合内正常绑定替换或自然分离时仅释放绑定不强拆组合；组合内异常/多命中中止则投递可取消的 `decor.post` 延迟清理（在 `close()` 中取消）；而在 `onHotReloading()` 退场、功能关闭及组合外绘图失败时保持**立即同步释放**，确保 API 102 热重载绝不滞留旧代 `Proxy` 处理器或 `ClassLoader`。
 - **零 Hook 进程与历史只含 `close()` 的宿主**：前者直接 O(1) 返回 `true`；后者暂不放进可回滚 `prepare`，仅放在 `setSavedInstanceState` 成功后的 `commit` 阶段执行并把失败标为 `restartRequired`，避免拒绝路径提前弄死旧代。
 
 ---

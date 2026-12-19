@@ -44,7 +44,7 @@ description: >-
 | --- | --- | --- | --- | --- |
 | **L1：进程内 ELF PLT/GOT** | 解析 `PT_DYNAMIC` 的 `R_AARCH64_JUMP_SLOT` + `R_AARCH64_GLOB_DAT`，原子替换指针 | C/Rust `.so` 对 libc/外部导出函数的调用 | 逐槽独立备份函数指针（防止破坏多模块 GOT 链）；先注册 GOT 页防 `MADV_DONTNEED` | `madvise` 保护盾、`setpriority` 后台线程降权 |
 | **L2：框架 Inline Hook** | `NativeAPIEntries::hookFunc` / `unhookFunc` | 标准函数入口（AAPCS64 C/Rust 或已认证无内部入边的 Dart 入口） | 先启用 `madvise` 保护并预注册 `[target, target+31]`；静态验证 `NoInteriorBranches`；并发调用端对 `original` 发布做 `sched_yield` 屏障且失败时回填原入口防死锁 | Rust `ZipArchive::new` / `Arc::drop_slow` / Binder 重连、Dart `Image.clone` / Monet 入口 |
-| **L3：4 字节原子近跳 + 近邻 RX 桥接** | 在 `±128 MiB` 内 `mmap` 匿名页写入汇编模板与配置，封为 `RX`，用单条原子 `B`/`BL` 替换目标 1 字 | Dart AOT 函数中部/调用点/分支翻转，需避开不透明重定位器与寄存器破坏 | 4 字节原子存储 + `__builtin___clear_cache`；目标页已入 `madvise` 保护；近邻分配失败即 fail-closed 放弃 | 单个 `TBZ→B` 翻转、Dock/标签/材质/调暗/模糊/离屏降帧桥接 |
+| **L3：4 字节原子近跳 + 近邻 RX 桥接** | 在 `±128 MiB` 内 `mmap` 匿名页写入汇编模板与配置，封为 `RX`，用单条原子 `B`/`BL` 替换目标 1 字 | Dart AOT 函数中部/调用点/分支翻转，需避开不透明重定位器与寄存器破坏 | 4 字节原子存储 + `__builtin___clear_cache`；目标页已入 `madvise` 保护；近邻分配失败即 fail-closed 放弃；多站点特性优先收敛为单页（`<= 4 KiB`）无重定位 `.rodata.<feature>` 统一槽表 | 单个 `TBZ→B` 翻转、Dock/标签/材质/调暗/模糊/离屏降帧、多站点平板 Dock/最近任务桥接 |
 | **L4：精确 16 字节非原子绝对跳转** | `LDR x0/x16, [PC,#8]; BR x0/x16; .quad bridge`（`PatchArm64Tail16`） | Dart 尾调用或 4 条连续指令可整块替代且不便受限于 `±128 MiB` 的位点 | **严格限定 `fresh_load`（未启动隔离体）**；硬编码允许列表 + 双重 `memcmp`；支持跨页（1/2 页）且临时加写权保留 `PROT_EXEC`；回滚失败绝不 `munmap` 桥接 | 图标高光、标签文本/行数、最近任务白底修正 |
 
 ---
@@ -60,7 +60,7 @@ description: >-
 | 宿主冷启动卡顿或 5s Input ANR（主线程卡在 `dlopen`） | ① 多模块重复全段扫描 `.text`；② Dart 函数数增长撑爆序言索引上限触发静默全扫；③ `dlopen` 内做重同步 I/O | 合并为单遍 `VerifiedDartImage` + 共享瞬态 `Arm64DartEntryIndex`（校验容量未饱和）+ 2-word `Arm64EntryFilter` 预筛；重操作与 IPC 移入特化后的独立工作线程。 |
 | `system_server` API 102 热重载后，原生宿主功能失效或状态查询永久失联 | Java 侧退场关闭了旧 `socketpair` 或返回 `STATUS_BUSY`，原生工作线程未正确指数退避重连，或租约未按 `CLOCK_BOOTTIME` 管理 | 原生 IPC 工作线程在断连/忙态下以有界退避重连新代 Java Broker，校验 `SO_PEERCRED` + `SO_PEERSEC`，并在断连期间维持独立租约自动到期安全降级。 |
 | 同库新增 Hook 后，原本正常的旧模块解析突然失败 | 新模块在旧模块扫描 `libapp.so` 之前就改写了共享代码页 | 拆分为两阶段：在原始只读镜像上统一完成所有模块 `Prepare` 发现，再按固定顺序安装补丁。 |
-| 离线 Unicorn/主机测试全绿，真机却无效果或闪退 | ① 离线未核对 APK 内剥离 `.so` 与受测未剥离 `.so` 的 `.text` SHA-256；② 离线对被调 Dart 函数打了桩，未跑真实 GC/渲染；③ 热重载后旧代原生 `.so` 仍在跑 | 核对 `.text` 摘要、`/proc/<pid>/maps` 新 APK inode、同 PID 能力位图与策略往返实测；Native 字节变更必须重启对应原生进程生效。 |
+| 离线 Unicorn/主机测试全绿，真机却无效果或闪退 | ① 离线未核对 APK 内剥离 `.so` 与受测未剥离 `.so` 的 `.text`/`.rodata.<feature>` SHA-256；② 离线对被调 Dart 函数打了桩，未跑真实 GC/渲染；③ 热重载后旧代原生 `.so` 仍在跑；④ 仅验静止截图漏掉 1–2 帧过渡闪烁或手势误触 | 核对 `.text`/`.rodata.*` 摘要、`/proc/<pid>/maps` 新 APK inode、同 PID 能力位图与策略往返实测；过渡动效须以逐帧/慢放录屏验收；Native 字节变更必须重启对应原生进程生效。 |
 
 ---
 
@@ -76,9 +76,9 @@ description: >-
    - 编译开启 `-fno-exceptions -fno-rtti -fno-threadsafe-statics -fvisibility=hidden -mbranch-protection=standard -Wall -Wextra -Werror`，链接用 `exports.map` 仅导出 `native_init` 并启用 `-Wl,--gc-sections -Wl,-z,relro -Wl,-z,now`。
    - 所有补丁先护页再写码、写后清 I-cache、全项验证通过后才置位 `installed` 能力位；所有功能默认关闭，通过 Binder 传递的双向认证 `socketpair` 与 `CLOCK_BOOTTIME` 独立租约受控开启。
 4. **三层验证金字塔**：
-   - **L1 主机 C++**：`-Werror` + ASan/UBSan/TSan + 单字/字段变异拒绝 + 复制函数到填充区验证歧义拒绝 + 5 类内部入边注入 + 保护页越界 + 回滚失败模拟 + **正重定位自证**（证明零硬编码 RVA/CID/哈希）。
-   - **L2 链接态 ARM64**：用 Unicorn / Capstone 或 ARM64 原生主机直接执行未剥离 Release `.so` 桥接机器码，并校验打入签名 APK 内的剥离 `.so` 与受测未剥离 `.so` 的 `.text` SHA-256 完全一致。
-   - **L3 真机验收**：原地递增 `versionCode` 更新 → 核对 API 102 热重载（如适用）与原生进程同 PID 全能力位握手 → 实测开关往返、日夜切换、实尺寸视觉与用户数据/壁纸/布局无损，并诚实记录未测边界。
+   - **L1 主机 C++**：`-Werror` + ASan/UBSan/TSan + 单字/字段变异拒绝 + 复制函数到填充区验证歧义拒绝 + 5 类内部入边注入 + 保护页越界 + 回滚失败模拟 + **跨模块零位点重叠校验** + 分层子能力独立 fail-closed 探针 + **正重定位自证**（证明零硬编码 RVA/CID/哈希）。
+   - **L2 链接态 ARM64**：用 Unicorn / Capstone 或 ARM64 原生主机直接执行未剥离 Release `.so` 桥接机器码，并校验打入签名 APK 内的剥离 `.so` 与受测未剥离 `.so` 的 `.text` 与无重定位 `.rodata.*` 桥接段 SHA-256 完全一致。
+   - **L3 真机验收**：原地递增 `versionCode` 更新 → 核对 API 102 热重载（如适用）与原生进程同 PID 全能力位握手 → 实测开关往返（含重启生效型与无重启即时生效型）、日夜切换、多形态设备隔离（如真实平板防护）、实尺寸视觉与慢放过渡帧及用户数据/壁纸/布局无损，并诚实记录未测边界。
 
 ---
 
