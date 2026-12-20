@@ -2,8 +2,9 @@
 set -euo pipefail
 
 # Fallback local sync script for offline use or previewing uncommitted edits.
-# For normal updates, commit & push to GitHub first and run:
-#   magpie library skill update
+# For normal updates, commit & push to GitHub first and run by skill name
+# (avoid bare `magpie library skill update`, which checks unrelated repos):
+#   magpie library skill update <skill-name>
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MAGPIE_SKILLS_DIR="${MAGPIE_SKILLS_DIR:-$HOME/.config/magpie/library/skills}"

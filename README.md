@@ -36,16 +36,18 @@ KeiSkills/
 ### Option 1: Install & Update via Magpie from GitHub (Recommended)
 
 1. Open Magpie's **Library** page and add skills from `hosizoraru/KeiSkills` (select the agents you want to receive them).
-2. Whenever this repository is updated, pull the latest published commits directly from GitHub:
-
-```bash
-magpie library skill update
-```
-
-To update a single skill:
+2. Whenever this repository is updated, pull only the updated skill(s) from GitHub (avoid running bare `magpie library skill update`, which checks every other GitHub-tracked skill in your library and consumes extra API calls/tokens):
 
 ```bash
 magpie library skill update <skill-name>
+```
+
+To update all skills in this repository (and nothing else):
+
+```bash
+for d in skills/*; do
+  [ -d "$d" ] && magpie library skill update "$(basename "$d")"
+done
 ```
 
 > **Note:** `magpie library skill update` skips skills whose local library folder was edited by hand (to protect local modifications). If you previously ran the local copy script or edited a skill inside `~/.config/magpie/library/skills/`, pass `--replace-edits` to overwrite it from GitHub, or keep using GitHub-managed updates only.
@@ -67,7 +69,7 @@ Supported environment overrides:
 - `MAGPIE_SKILLS_DIR`: target Magpie skills directory (default: `~/.config/magpie/library/skills`)
 - `MAGPIE_SKILL_AGENTS`: comma-separated agent targets (default: `agy,antigravity,claude,codex`)
 
-> **Warning:** This script deletes and replaces (`rm -rf` + `cp -R`) each matching folder inside `MAGPIE_SKILLS_DIR` and does not record a GitHub commit hash. For normal updates, use **Option 1** (`git push` → `magpie library skill update`).
+> **Warning:** This script deletes and replaces (`rm -rf` + `cp -R`) each matching folder inside `MAGPIE_SKILLS_DIR` and does not record a GitHub commit hash. For normal updates, use **Option 1** (`git push` → `magpie library skill update <skill-name>`).
 
 ## Important Caveats
 
@@ -78,7 +80,7 @@ Supported environment overrides:
 ## Maintenance Workflow (Single Source of Truth)
 
 1. Edit and commit skill updates **only** in this repository under `skills/`. Keep files free of local machine paths (e.g. `/Users/...`) and personal emails.
-2. Push changes to GitHub (`git push origin main`), then run `magpie library skill update` so Magpie pulls from `hosizoraru/KeiSkills` and updates your local agents cleanly.
+2. Push changes to GitHub (`git push origin main`), then run `magpie library skill update <skill-name>` only for the changed skill(s) so Magpie pulls from `hosizoraru/KeiSkills` without checking unrelated repositories.
 3. For consumer repositories that bundle skills for Fork/PR contributors (such as `KeiHome`), copy updated folders one-way from `skills/` into the target repo's `.agents/skills/` rather than editing both places.
 
 ## Scope & Attribution
