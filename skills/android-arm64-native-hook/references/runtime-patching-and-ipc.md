@@ -115,7 +115,10 @@ Android SELinux 策略禁止 `system_server` 与应用进程直接监听或连�
 3. **无信号安全 I/O**：所有 `send`/`recv` 使用 `MSG_NOSIGNAL | MSG_DONTWAIT` 杜绝 `SIGPIPE`，`poll`/`recv`/`send`/`sem_wait` 一律包裹 `EINTR` 重试循环，模块不安装任何进程级 signal handler。
 
 ### 5.2 能力位图、启动锁存引导、`CLOCK_BOOTTIME` 独立租约与热重载无缝续连
-- **启动锁存（Boot-Latched）vs 实时可变拆分**：对于会实例化互斥控制器或系统窗口生命周期的特性（如替换整套 Dock 控制器或创建常驻悬浮窗），严禁在运行中的 Dart 隔离体内混跑两套生命周期；必须在 `libapp.so` 启动隔离体之前，通过同一经认证的系统 Binder 事务执行一次**同步 Pre-Dart 引导查询**（仅对 `kChannelNoService` / `kBrokerStatusBusy` 等瞬态竞争做有限重试如最多 3 次、50/100 ms 退避，其余异常一律 fail-closed 为 `0`）锁定本进程启动态，并用**成对能力位**区分“已安装支持（`CAP`）”与“本次启动生效（`CAP_ACTIVE`）”，方便 App 侧准确展示“需重启宿主以生效”提示；其余轻量参数（间距、数量、附加图标、材质）及尾声尾调用同步开关仍走策略 socket 实时生效且无需重启（提交实时子选项时应掩码屏蔽仅重启生效的启动锁存位，避免切换它们时触发无谓的材质刷新）。
+- **启动锁存（Boot-Latched）vs 实时可变拆分与冷启动首启引导**：对于会实例化互斥控制器或系统窗口生命周期的特性（如替换整套 Dock 控制器或创建常驻悬浮窗），严禁在运行中的 Dart 隔离体内混跑两套生命周期；必须在 `libapp.so` 启动隔离体之前，通过同一经认证的系统 Binder 事务执行一次**同步 Pre-Dart 引导查询**锁定本进程启动态，并用**成对能力位**区分“已安装支持（`CAP`）”与“本次启动生效（`CAP_ACTIVE`）”，方便 App 侧准确展示“需重启宿主以生效”提示；其余轻量参数（间距、数量、附加图标、材质）及尾调用同步开关仍走策略 socket 实时生效且无需重启（提交实时子选项时应掩码屏蔽仅重启生效的启动锁存位，避免切换它们时触发无谓的材质刷新）。冷启动首启必须堵死三处竞态：
+  1. **首次原生握手懒恢复 Broker**：`onSystemServerStarting` 早于 `SystemServer.startOtherServices()` 发布 `LauncherAppsServiceInternal`，而原生宿主冷启动时 `libapp.so` 早于 Dart 注册 `LauncherApps` 回调约 2 s 即发起 Pre-Dart 引导查询。`IPackageManager.onTransact` 拦截到私有事务码时，须先在 `Binder.clearCallingIdentity()` 保护下（认证前务必 `restoreCallingIdentity` 保留真实调用方 UID/PID）按需懒恢复 `LauncherAppsImpl`，必要时在该活进程 Binder 路径兜底 `ActivityThread.getSystemContext()`（**切勿**在 `onSystemServerStarting` 早启动阶段兜底，以免 AMS 未就绪时注册广播失败），使首条引导请求即命中就绪 Broker。
+  2. **偏好读取异常禁止静默回落 `0`**：服务端读取 `RemotePreferences` 抛异常时绝不可吞掉并返回 `status=0, options=0`（会伪造“关闭态”永久锁死本次进程生命周期），应记录日志并返回 `STATUS_BUSY` 触发重试。
+  3. **C++ 端重试 `STATUS_BUSY` 与 `STATUS_INACTIVE`**：引导调用对 `kChannelNoService`、`kBrokerStatusBusy (2)` 与 `kBrokerStatusInactive (3)` 一并做有限退避重试（如最多 4 次、`50/100/200 ms`，其余异常 fail-closed 为 `0`），同时覆盖冷启动早期握手与 API 102 热重载切换窗口。
 - **跨代向后兼容的选项位裁剪与分层独立 Fail-Closed**：当模块热更新新增高层选项位（如 Phase B 扩展位），而原生宿主尚未重启仍在运行旧版 `.so` 时，Java 协议层在发送前须按当前驻留原生能力位图自动剥离旧 `.so` 未声明的新位，确保旧代的基础实时选项依然干净 ACK 而不触发参数校验拒收。
 - **帧协议与持久保活**：握手 Greeting 携带进程 PID、协议版本与 **能力位图**（仅在每项能力全部解析校验并写码成功后才 release 置位）；支持持久通道与轻量能力确认帧（如 24 B `PING` 帧），避免常规状态查询反复拆建 Binder 通道；若后续晚加载的 `.so` 改变了能力位图，在 ACK 后主动关链触发重握广播新能力。
 - **独立 `CLOCK_BOOTTIME` 租约**：每项功能拥有独立租约（如 45 s），以包含休眠时间的 `CLOCK_BOOTTIME` 计时；超时自动归零关闭策略，防止 `system_server` 异常或模块停用后宿主永久停留在旧策略。
@@ -123,6 +126,10 @@ Android SELinux 策略禁止 `system_server` 与应用进程直接监听或连�
   - 旧代 Java 退场时调用 Broker `stop()`，通过 `Os.shutdown(fd, SHUT_RDWR)` 唤醒阻塞读写、关闭持有的所有 `socketpair`，对交接期的新请求返回明确状态码（如 `STATUS_BUSY` / `STATUS_INACTIVE`）。
   - 原生工作线程侦测断连后关闭旧 FD，按有界退避重试（遇 `STATUS_BUSY` 立即重置为最小退避如 250 ms，上限 1000 ms），退避期间继续执行租约到期检查，并在新代 Java Broker 就绪后自动重连恢复，**全程无需重启原生宿主进程**。
   - **区分“正常 greeting 探测”与“异常 0 ms 紧循环”**：若 `HandleConnection` 在 greeting 后收到非法被拒请求（`!accepted`）或连续出现多次（如 `>= 4` 次）无任何已接受请求的短命断开（`< 250 ms`），必须回落至指数退避防打爆 `system_server` Binder 线程池；但对于客户端单次正常的“读完 greeting 即关”连通性探测，应保持 `kChannelOk` 立即续连，**切勿**误记为 `greeting failed` 警告或立即施以 250 ms 惩罚。
+- **应用内重启宿主后的零竞态同步、后台兜底唤醒与收敛判定**：
+  - **服务端先同步再回报**：当 App 触发重启宿主后立刻轮询状态，服务端 `checkStatus` 可能阻塞等待新进程连接并比 `onLauncherReady()` 投递的材质同步早数毫秒醒来，导致首份状态报告虽已带新 PID 和能力位，但所有配置 ACK 均为 `null`。应在状态探针 `isAvailable()` 观测到新进程身份或队列存在脏配置时，先在同条持久连接上同步脏材质（约 6 ms）再构造并回报状态，确保首份回报即带齐全部 ACK。
+  - **非侵入式后台唤醒兜底**：`ActivityManagerInternal.killProcess` 杀掉桌面后通常由 SystemUI 绑定的 `TouchInteractionService` 自动拉起，但在重启退避或未绑定场景下可能停留在未启动态直至用户返回桌面。可在重启控制广播返回 `SENT` 后挂一条可取消的延时兜底（如 `1.8 s`），仅当 Broker 仍未观测到新进程时，在后台短时 `acquireUnstableContentProviderClient` 目标宿主安全 Provider 后立即 `close()`，既唤醒进程加载原生库又不切离前台 App。
+  - **App 侧严格收敛判定与自适应轮询**：重启收敛判定（`isSettled`）绝不可仅取 `!requiresRestart`（因为 `report == null` 或 `UNAVAILABLE` 时 `requiresRestart` 也可能为 `false` 而提前终止重试），必须同时校验：① 收到新的非空 `READY` 进程 `(pid, startTicks) != previous`；② 启动锁存能力位与已保存偏好一致；③ 当前页面全部受支持项已退出 `PENDING`/`CHECKING`/`UNKNOWN`。同时页面轮询在待确认或断连态应采用有界短退避（如 `3s → 3s → 5s → 10s → 30s`）并支持由未收敛重启事件主动唤醒休眠循环；重启横幅在 `restarting` 期间锁定可见并保留上一非空重启原因，防止进程短暂离线时卡片闪烁或误清失败态。
 
 ### 5.3 热路径零分配、RCU 与日志限频
 - **可变长策略 RCU 读固定**：读者通过 `LDAXR`/`STLXR` 递增活跃读者计数（带 `UINT32_MAX` 饱和检查 + `CLREX`）→ `DMB ISH` → `LDAR` 读不可变快照指针 → 读完后递减；写者预分配新快照（及到期回退快照）→ `__atomic_exchange_n(..., __ATOMIC_SEQ_CST)` + 全栅栏 → 旧快照挂入定长退役链表（上限如 4 个），待 `readers == 0` 惰性回收。
