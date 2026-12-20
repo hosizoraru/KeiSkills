@@ -69,7 +69,7 @@
 
 ### 3.4 原子 4 字节近跳与近邻 `±128 MiB` RX 桥接页
 - AArch64 直接分支 `B`（`0x14000000`）/ `BL`（`0x94000000`）覆盖 `[-0x8000000, +0x8000000)`。
-- 在目标站点周围按 `±16 MiB .. ±112 MiB` 步进探测 `mmap(hint, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)`，写入模板代码与紧邻配置常量 → `__builtin___clear_cache` → `mprotect(PROT_READ | PROT_EXEC)` 封页（绝不留 `W+X`）。
+- **密集 ASLR 下的双向近邻分配与 `/proc/self/maps` 空洞页回退**：在 Android 15–17 密集共享库 ASLR 布局下（实测目标库周边 12 个粗步长提示仅 `0–1/12` 空闲，但存在 30–60+ 处真实空洞），纯粗步长 `mmap(hint)` 极易失效。正确做法先按全站点交集 `[max_site - 0x7ff0000, min_site + 0x7ff0000]` 算定双向可达窗（保证 `site ↔ [code, code+bytes-4]` 在 4K/16K/64K 页下均可回跳），先用 `MAP_FIXED_NOREPLACE`（严禁裸 `MAP_FIXED`；遇 `EEXIST` 零拷贝跳过不触发远端分配）快速探测粗步长，未命中时单遍扫描 `/proc/self/maps`（务必整行排空）收集真实空洞页、按空洞从大到小优先尝试（空洞 `>= bytes + 2*page` 时两侧各留 1 页未映射隔离保护页），写入模板代码与紧邻配置常量 → `__builtin___clear_cache` → `mprotect(PROT_READ | PROT_EXEC)` 封页（绝不留 `W+X`）。
 - 写目标指令前校验当前页 `PROT_EXEC`、注册 `madvise` 保护、确认当前字等于 `expected`（若已等于 `replacement` 幂等返回）→ `mprotect(prot | PROT_WRITE)` → `__atomic_store_n(target, replacement, __ATOMIC_RELEASE)` → `__builtin___clear_cache` → 恢复原权限（失败时回写 `expected` + 清缓存）。
 - **多站点按页批量写码（`PatchArm64InstructionsBatch`）**：当单个特性需要打入 40–100+ 处 4 字节跳板时，逐点调用单次 `PatchArm64Instruction` 会触发 100+ 次完整 `/proc/self/maps` 内核 VMA 扫描与 ~200 次 `mprotect` TLB shootdown（冷启动耗时 ~100–250 ms）。应提供批量接口：加写码互斥锁一次 → 单遍读取 `/proc/self/maps` 收集全部唯一目标页权限（全部匹配即早停）→ **写码前一次性完成全部位点的 `expected` 校验与保护页预登记** → 按唯一页分组执行单次 `mprotect(RWX) → 原子写入该页全部位点 → __builtin___clear_cache → mprotect(RX)`（HyperOS 4 Home 1036 真机实测：Pad Dock 40 处 + Pad Recents 72 处共 112 处站点 `< 1 ms` 完成）。
 - **启动锁存关闭态免打补丁**：对于 `boot_active` 在进程生命周期内永不翻转的特性（如默认关闭的 Pad Dock 或仅开基础态未开悬浮扩展态），在结构解析与原始字校验、保护盾就绪后直接置位能力掩码并**跳过未激活分组的 `mmap` 与代码补丁**（例如基础态仅打共享前置位点 `B1`，跳过 `B2..B13`），实现默认关闭态零受护页占用与零热路径跳转开销。
