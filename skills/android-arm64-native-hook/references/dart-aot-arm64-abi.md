@@ -108,9 +108,9 @@ Dart AOT 不遵循普通 C/C++ 的 AAPCS64 调用约定，以下寄存器具有�
 3. **同库补丁顺序碰撞（Prepare 与 Patch 必须分离）**：
    - 若 Dock 或最近任务钩子先于 Monet 改写了 `libapp.so` 中的共用方法（如 `IconComposer.applyStyle`），后运行的 Monet 解析器会因字节已被改动而拒接。
    - 规范：对同一 `.so` 拆成「阶段 1：原始只读镜像上共享 `Arm64DartEntryIndex` 完成全部模块 `Prepare` 发现」→「阶段 2：按稳定顺序落盘各模块补丁，写前再次校验 `expected` 字节」。
-4. **共享未克隆缓存对象导致的 `RawImage` 生命周期崩溃**：
-   - 当 OEM 图标缓存在淘汰或刷新时直接对共享 `ui.Image` 调用 `dispose()`、且 `State.dispose` 被优化为空操作时，重建 `RawImage.updateRenderObject → Image.clone` 会因 `disposed == true` 抛异常。
-   - 最小安全修法在叶节点 `Image.clone` 入口拦截：精确核对调用方返回 PC、`x29 - frame_size == original x15`、`x1` 已释放但同帧 `RenderImage` 仍持有未释放且底层 engine 句柄完全一致的活包装器时，才将 `x1` 重定向到该活包装器并尾跳原 `Image.clone`；零堆变异、零泄漏、不伪造首次挂载图像。
+4. **共享未克隆缓存对象导致的 `RawImage` / `_SnappedRawImage` 生命周期崩溃**：
+   - 当 OEM 图标缓存在淘汰或刷新时直接对共享 `ui.Image` 调用 `dispose()`、且 `State.dispose` 被优化为空操作时，重建 `RawImage.updateRenderObject → Image.clone` 会因 `disposed == true` 抛异常；新版桌面（如 `1383+`）还会按请求尺寸分支构造像素对齐兄弟控件 `_SnappedRawImage` / `_RenderSnappedRawImage` 走同一 `Image.clone` 入口。
+   - 最小安全修法在叶节点 `Image.clone` 入口拦截，并预留**可选第二恢复槽位** `(return_pc, cid, spill_slot, image_field)`（旧版本自动置 `0` 零开销）：精确核对调用方返回 PC、`x29 - frame_size == original x15`、`x1` 已释放但同帧 `RenderImage` / `_RenderSnappedRawImage` 仍持有未释放且底层 engine 句柄完全一致的活包装器时，才将 `x1` 重定向到该活包装器并尾跳原 `Image.clone`；零堆变异、零泄漏、不伪造首次挂载图像。
 5. **离屏渲染/Ticker 泄漏与编辑态拖拽冲突**：
    - 给桌面标签加长文本滚动（`Marquee`）或离屏卡片挂钩时，缓存页的隐藏 Ticker 可烧掉 >95% 单核 CPU；用 `TickerMode` 依页面可见性暂停离屏 Ticker，但须同时判断编辑态（拖拽跨页期间保持激活，避免落位动画卡死）。
 6. **对象尺寸漂移防越界写入**：
@@ -118,3 +118,6 @@ Dart AOT 不遵循普通 C/C++ 的 AAPCS64 调用约定，以下寄存器具有�
 7. **编译器寄存器互换、内联偏移与负收益回滚**：
    - 小版本升级常出现寄存器分配互换（如 `x1` ↔ `x4`）或微小 getter 被内联进调用方，解析器应通过结构验证提取真实寄存器编号/槽偏移传给桥接配置，而不是硬编码。
    - 任何性能向钩子必须以成对真机 A/B 指标验收：曾实测在 `RawImage.updateRenderObject` 中跳过克隆直接复用 `RenderImage` 句柄反而让 4 组 A/B 中 3 组的 late presents 恶化（111 → 138），**发现负收益须果断回滚并留档原因**。
+8. **叶函数浮点早退绕过（严禁篡改兼控原生步长的静态标志）与入口 `null` 早退动作触发**：
+   - 放宽动态图标降采样（如 `MamlImageDownsample.rootTargetPxFor`）时，切忌直接改写隔离体静态表中的全局开关（如 `[field_table+0x6ad8]` 可能同时控制 C/FFI `NativeImage` 结构体步长 `0x30` vs `0x28`，篡改会诱发原生越界崩溃）；应核验全部调用方是否以 `fcmp d0, 0.0; b.le <skip>` 判定跳过降采样，在叶函数返回处直接返回 `0.0` 或按倍率缩放 `d0`，做到零原生 ABI 副作用。
+   - 拦截动作入口（如全局搜索胶囊 `startGlobalSearchByWindow`）时，先确认全部调用方均接受返回 Dart `null`（`x22`），再在 `.rodata.*` 无帧桥接中以 `ldar` 读开关、原始 AArch64 `svc #0`（`__NR_write = 64`）写 `EFD_NONBLOCK` `eventfd` 唤醒原生线程，随后直接 `mov x0, x22; ret`，全程不建栈帧、不触碰 `sp`、零 C/JNI 调用。

@@ -120,7 +120,7 @@ Android SELinux 策略禁止 `system_server` 与应用进程直接监听或连�
   2. **偏好读取异常禁止静默回落 `0`**：服务端读取 `RemotePreferences` 抛异常时绝不可吞掉并返回 `status=0, options=0`（会伪造“关闭态”永久锁死本次进程生命周期），应记录日志并返回 `STATUS_BUSY` 触发重试。
   3. **C++ 端重试 `STATUS_BUSY` 与 `STATUS_INACTIVE`**：引导调用对 `kChannelNoService`、`kBrokerStatusBusy (2)` 与 `kBrokerStatusInactive (3)` 一并做有限退避重试（如最多 4 次、`50/100/200 ms`，其余异常 fail-closed 为 `0`），同时覆盖冷启动早期握手与 API 102 热重载切换窗口。
 - **跨代向后兼容的选项位裁剪与分层独立 Fail-Closed**：当模块热更新新增高层选项位（如 Phase B 扩展位），而原生宿主尚未重启仍在运行旧版 `.so` 时，Java 协议层在发送前须按当前驻留原生能力位图自动剥离旧 `.so` 未声明的新位，确保旧代的基础实时选项依然干净 ACK 而不触发参数校验拒收。
-- **帧协议与持久保活**：握手 Greeting 携带进程 PID、协议版本与 **能力位图**（仅在每项能力全部解析校验并写码成功后才 release 置位）；支持持久通道与轻量能力确认帧（如 24 B `PING` 帧），避免常规状态查询反复拆建 Binder 通道；若后续晚加载的 `.so` 改变了能力位图，在 ACK 后主动关链触发重握广播新能力。
+- **帧协议、能力位图上限与持久保活**：握手 Greeting 携带进程 PID、协议版本与 **能力位图**（仅在每项能力全部解析校验并写码成功后才 release 置位；Java 侧有符号 `Int` 能力位图应严格留在 31 个正整数位 `0..30` / `KNOWN <= Int.MAX_VALUE`，保持负数作错误哨兵，满载后若需继续扩展须新增协议扩展字而绝不复用符号位 bit 31，同步将非法掩码单测更新为 `Int.MIN_VALUE`）；支持持久通道与轻量能力确认帧（如 24 B `PING` 帧），避免常规状态查询反复拆建 Binder 通道；若后续晚加载的 `.so` 改变了能力位图，在 ACK 后主动关链触发重握广播新能力。
 - **独立 `CLOCK_BOOTTIME` 租约**：每项功能拥有独立租约（如 45 s），以包含休眠时间的 `CLOCK_BOOTTIME` 计时；超时自动归零关闭策略，防止 `system_server` 异常或模块停用后宿主永久停留在旧策略。
 - **Java 热重载无缝交接与防 0 ms 自旋**：
   - 旧代 Java 退场时调用 Broker `stop()`，通过 `Os.shutdown(fd, SHUT_RDWR)` 唤醒阻塞读写、关闭持有的所有 `socketpair`，对交接期的新请求返回明确状态码（如 `STATUS_BUSY` / `STATUS_INACTIVE`）。
@@ -141,3 +141,4 @@ Android SELinux 策略禁止 `system_server` 与应用进程直接监听或连�
 2. **双原子活跃观察者排空（卸载/重映射修复前必做）**：每条汇编观察者入口用 `ldaxr`/`stlxr` 递增 `active_count` 后再 `ldar` 读 `retiring`（非零即直跳出口并递减）；执行 `RemoveInlineHook` 或补丁重映射修复前，先置 `retiring = 1` 并推进 `owner_epoch` 失效旧观测，循环等待全部 `active_count == 0` 且隔 `1 ms` 二次确认静默后才允许改写或卸载，超时则延迟修复绝不硬拆。
 3. **`A → B → A` 状态回执记录实发值**：异步发布完成后，`RecordPublication` 必须写入**本次实际发送的 `(state, generation, owner_epoch)` 快照**，绝不可把发送完毕瞬间已变化的当前实时值记作“已送达”，否则发送 `B` 期间状态切回 `A` 会被误认为已同步而永久丢失修正广播。
 4. **轻量按需重映射自检**：可在低频用户输入边界检查关键补丁页是否被意外还原，检测到重映射时先失效旧 `owner_epoch`、完成上述双静默排空后再重装，避免盲目高频轮询 `/proc/self/maps`。
+5. **复用现有策略工作线程 `WaitForFd` 派发 Dart→Java 用户动作（零新增线程）**：当 Dart 汇编钩子需要触发由 Java 侧执行的低频用户动作（例如桌面搜索胶囊改跳指定应用）时，不必另起后台线程；直接把 `EFD_NONBLOCK` `eventfd` 并入既有策略线程的 `WaitForFd` 与断连退避等待循环中 `poll`，醒来排空计数后向 `system_server` Java Broker 发送专属已认证 Binder 事务执行启动逻辑，既维持恒定线程数、复用 `SO_PEERCRED`/调用方身份校验，又天然跨越 API 102 Java 热重载自愈。
