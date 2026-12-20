@@ -44,7 +44,7 @@ description: >-
 | --- | --- | --- | --- | --- |
 | **L1：进程内 ELF PLT/GOT** | 解析 `PT_DYNAMIC` 的 `R_AARCH64_JUMP_SLOT` + `R_AARCH64_GLOB_DAT`，原子替换指针 | C/Rust `.so` 对 libc/外部导出函数的调用 | 逐槽独立备份函数指针（防止破坏多模块 GOT 链）；先注册 GOT 页防 `MADV_DONTNEED` | `madvise` 保护盾、`setpriority` 后台线程降权 |
 | **L2：框架 Inline Hook** | `NativeAPIEntries::hookFunc` / `unhookFunc` | 标准函数入口（AAPCS64 C/Rust 或已认证无内部入边的 Dart 入口） | 先启用 `madvise` 保护并预注册 `[target, target+31]`；静态验证 `NoInteriorBranches`；并发调用端对 `original` 发布做 `sched_yield` 屏障且失败时回填原入口防死锁 | Rust `ZipArchive::new` / `Arc::drop_slow` / Binder 重连、Dart `Image.clone` / Monet 入口 |
-| **L3：4 字节原子近跳 + 近邻 RX 桥接** | 在 `±128 MiB` 内 `mmap` 匿名页写入汇编模板与配置，封为 `RX`，用单条原子 `B`/`BL` 替换目标 1 字 | Dart AOT 函数中部/调用点/分支翻转，需避开不透明重定位器与寄存器破坏 | 4 字节原子存储 + `__builtin___clear_cache`；目标页已入 `madvise` 保护；近邻分配失败即 fail-closed 放弃；多站点特性优先收敛为单页（`<= 4 KiB`）无重定位 `.rodata.<feature>` 统一槽表 | 单个 `TBZ→B` 翻转、Dock/标签/材质/调暗/模糊/离屏降帧、多站点平板 Dock/最近任务桥接 |
+| **L3：4 字节原子近跳 + 近邻 RX 桥接** | 在 `±128 MiB` 内 `mmap` 匿名页写入汇编模板与配置，封为 `RX`，用单条原子 `B`/`BL` 替换目标 1 字 | Dart AOT 函数中部/调用点/分支翻转，或剥离版 Rust/C++ 函数中部无状态绕行（复用原函数 RAII 解锁与析构尾声），避开不透明重定位器与寄存器破坏 | 4 字节原子存储 + `__builtin___clear_cache`；目标页已入 `madvise` 保护（跨库晚加载保护盾时须复位 `idle` 等待重入）；近邻分配失败即 fail-closed 放弃；多站点特性优先收敛为单页（`<= 4 KiB`）无重定位 `.rodata.<feature>` 统一槽表 | 单个 `TBZ→B` 翻转、Dock/标签/材质/调暗/模糊/离屏降帧、多站点平板 Dock/最近任务桥接、Rust `TopTaskTracker` 稀疏覆写守卫 |
 | **L4：精确 16 字节非原子绝对跳转** | `LDR x0/x16, [PC,#8]; BR x0/x16; .quad bridge`（`PatchArm64Tail16`） | Dart 尾调用或 4 条连续指令可整块替代且不便受限于 `±128 MiB` 的位点 | **严格限定 `fresh_load`（未启动隔离体）**；硬编码允许列表 + 双重 `memcmp`；支持跨页（1/2 页）且临时加写权保留 `PROT_EXEC`；回滚失败绝不 `munmap` 桥接 | 图标高光、标签文本/行数、最近任务白底修正 |
 
 ---

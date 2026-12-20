@@ -57,7 +57,7 @@
   1. 在安装任何 PLT/Inline/4B/16B 补丁前，先在运行时库（如 `libhyper_os_flutter.so`）的 `.rela.plt` 与 `.rela.dyn` 中收集全部 `madvise` 槽位（`R_AARCH64_JUMP_SLOT` + `R_AARCH64_GLOB_DAT`）。
   2. 为每个槽位分配独立模板函数 `GuardedMadviseSlot<0..N-1>`，把该槽原本的函数指针（可能是上游另一模块的钩子，而非裸 `libc::madvise`）存入槽位专属备份，**完整维系多模块 GOT 链**（无论另一模块采用直接 GOT 覆写还是 `lsplt::RegisterHook`，双向加载顺序均可串行保护各自受护页）。
   3. 维护充足上限的无锁/自旋保护页数组（如 256 页，避免多特性 Dart 钩子跨 50+ 页时临近上限）及 `[min_page, max_page]` 包围盒，满容时必须输出 `ANDROID_LOG_ERROR` 而非静默失败：快速路径先检查 `advice == MADV_DONTNEED`、`count > 0` 与区间相交，不命中零扫描直透 `original`；命中时把原区间沿受保护页切分为若干未保护子段分别透传（始终用运行时 `sysconf(_SC_PAGESIZE)` 兼容 4K/16K 页）。
-  4. **时序红线**：任何写码动作（包括调用 `entries->hookFunc` 覆写 `[target, target+31]` 的 1–2 个页）都必须在**实际写码之前**将涉及页加入保护表，消除并发 `MADV_DONTNEED` 竞态。
+  4. **时序红线与跨库延迟重试**：任何写码动作（包括调用 `entries->hookFunc` 覆写 `[target, target+31]` 的 1–2 个页）都必须在**实际写码之前**将涉及页加入保护表，消除并发 `MADV_DONTNEED` 竞态。若待挂钩的辅助业务库（如 `libapp_launcher.so`）早于持有 `madvise` 的运行时库加载，导致 `EnsureMadviseGuard()` 首次返回 `false`，安装状态机**必须复位回 `idle`（绝不可永久置为 `disabled`）**，并在运行时库完成保护盾初始化后由 `HandleLoadedLibrary` 再次触发安装。
 
 ### 3.2 进程内 ELF PLT/GOT 钩子
 - 通过 `dl_iterate_phdr` 解析 `DT_SYMTAB`/`DT_STRTAB`/`DT_HASH`/`DT_GNU_HASH`/`DT_JMPREL`/`DT_RELA` 定位目标符号的所有重定位槽。
@@ -97,6 +97,9 @@
 4. **受控线程优先级治理与可取消退避自愈**：
    - 通过 PLT 钩子拦截 `setpriority`，仅对显式白名单后台 worker 线程名（如 `maml-async-*`、`*-frb-pool`）将激进的 `nice -20` 钳位至 `0`（严禁误伤 UI/Raster/RenderThread），并用定长跟踪表 + `busy`/`generation` 纪元与条件变量确保策略关闭或租约过期时无竞态恢复原始 `nice`。
    - 对 Binder 断连自愈钩子用 `thread_local bool` 防重入、对非 UI 线程做短切片轮询等待（如 15 ms 切片），并按周期节流触发重连。
+5. **剥离版 Rust 函数中部无状态 4 字节 `B` 绕行（复用原函数 RAII 解锁与析构尾声）**：
+   - 当需要拦截 Rust 函数中段的某次状态覆写（例如阻止稀疏回调清空 `TopTaskTracker` 缓存项），但又必须保留函数前半段副作用与 `RwLockWriteGuard` / 栈对象析构时，不必做高侵入的入口 `hookFunc` 重写：可在覆写指令（如 `memmove` 之前）打入单条原子 4 字节近跳 `B` 至近邻 RX 桥接（如 52 B 无状态模板）。
+   - 解析器通过唯一 `.rodata` 日志锚点 + 调用链两端结构核验（如构造函数字段写入偏移 + `drop_in_place<T>` 对 `Option<String>` niche `-1 == None` 的精确判定）零硬编码确认栈上新对象与锁内旧对象布局；桥接在发现应跳过覆写时直接 `B` 跳至原函数已有的 `RwLockWriteGuard` 解锁 + `drop_in_place(new_entry)` 尾声块，不触碰锁状态与前半段投递，且零分配、零全局状态。
 
 ---
 

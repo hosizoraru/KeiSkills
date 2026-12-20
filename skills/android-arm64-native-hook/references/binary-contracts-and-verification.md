@@ -84,7 +84,7 @@
 
 ### Layer 2：链接态 ARM64 机器码执行与 `.text` / `.rodata.*` SHA-256 验真
 - 离线用 **Unicorn ARM64**（或原生 ARM64 主机 + Mach-O/ELF 未重定位 `.text` 逐字节校验）直接加载并执行 Release 构建产出的未剥离 `.so` 桥接机器码，覆盖边界条件（如把单宿主对象末尾贴在可读内存页尾，一旦误读双宿主偏移立即触发页错误捕获 OOB；对无重定位 `.rodata.<feature>` 统一槽表须同时覆盖首尾极限槽位、关闭强制跳转门控、全选项位组合以及精确 IEEE-754 浮点计算）。
-- **防止“测的不是包的”**：在发布/验收时，显式核对打入已签名 Release APK 中的剥离 `lib/arm64-v8a/lib*.so` 与受测未剥离 `.so` 的 **`.text` 段及每个无重定位 `.rodata.<feature>` 桥接段 SHA-256 完全一致**，并留存 APK、`mapping.txt` 与未剥离 `.so`。
+- **防止“测的不是包的”**：在发布/验收时，显式核对打入已签名 Release APK 中的剥离 `lib/arm64-v8a/lib*.so` 与受测未剥离 `.so` 的 **`.text` 段、`.rodata` 段 SHA-256 及每个无重定位 `.rodata.<feature>` 桥接模板字节切片完全一致**（注意 LLD 链接会将各 `.rodata.<feature>` 合并进统一 `.rodata`，单段比对须按模板精确字节包含校验，全段则直接比对剥离与未剥离 `.so` 的 `.text` + `.rodata` SHA-256），并留存 APK、`mapping.txt` 与未剥离 `.so`。
 
 ### Layer 3：真机验收五步闭环（离线仿真无法替代真机）
 离线仿真对被调 Dart 函数打了桩，无法替代真实 Dart GC、Flutter 渲染管线、SELinux 策略与 OEM 系统调度。每次原生适配或发版须在授权真机分别给出五栏独立证据：
