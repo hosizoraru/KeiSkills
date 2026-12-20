@@ -56,8 +56,8 @@
 - **标准防御实现**：
   1. 在安装任何 PLT/Inline/4B/16B 补丁前，先在运行时库（如 `libhyper_os_flutter.so`）的 `.rela.plt` 与 `.rela.dyn` 中收集全部 `madvise` 槽位（`R_AARCH64_JUMP_SLOT` + `R_AARCH64_GLOB_DAT`）。
   2. 为每个槽位分配独立模板函数 `GuardedMadviseSlot<0..N-1>`，把该槽原本的函数指针（可能是上游另一模块的钩子，而非裸 `libc::madvise`）存入槽位专属备份，**完整维系多模块 GOT 链**（无论另一模块采用直接 GOT 覆写还是 `lsplt::RegisterHook`，双向加载顺序均可串行保护各自受护页）。
-  3. 维护充足上限的无锁/自旋保护页数组（如 256 页，避免多特性 Dart 钩子跨 50+ 页时临近上限）及 `[min_page, max_page]` 包围盒，满容时必须输出 `ANDROID_LOG_ERROR` 而非静默失败：快速路径先检查 `advice == MADV_DONTNEED`、`count > 0` 与区间相交，不命中零扫描直透 `original`；命中时把原区间沿受保护页切分为若干未保护子段分别透传（始终用运行时 `sysconf(_SC_PAGESIZE)` 兼容 4K/16K 页）。
-  4. **时序红线与跨库延迟重试**：任何写码动作（包括调用 `entries->hookFunc` 覆写 `[target, target+31]` 的 1–2 个页）都必须在**实际写码之前**将涉及页加入保护表，消除并发 `MADV_DONTNEED` 竞态。若待挂钩的辅助业务库（如 `libapp_launcher.so`）早于持有 `madvise` 的运行时库加载，导致 `EnsureMadviseGuard()` 首次返回 `false`，安装状态机**必须复位回 `idle`（绝不可永久置为 `disabled`）**，并在运行时库完成保护盾初始化后由 `HandleLoadedLibrary` 再次触发安装。
+  3. 维护充足上限的无锁/自旋保护页数组（多特性 Dart 钩子如 Pad Dock + Pad Recents + Monet + Glass 叠加可跨 ~200+ 页，建议上限 `512` 仅增 2 KiB `.bss` 以彻底消除 `256` 饱和悬崖）及 `[min_page, max_page]` 包围盒，满容时必须输出 `ANDROID_LOG_ERROR` 而非静默失败：快速路径先检查 `advice == MADV_DONTNEED`、`count > 0` 与区间相交，不命中零扫描直透 `original`；命中时把原区间沿受保护页切分为若干未保护子段分别透传（始终用运行时 `sysconf(_SC_PAGESIZE)` 兼容 4K/16K 页）。
+  4. **时序红线、跨库延迟重试与互斥串行化**：任何写码动作（包括调用 `entries->hookFunc` 覆写 `[target, target+31]` 的 1–2 个页）都必须在**实际写码之前**将涉及页加入保护表，消除并发 `MADV_DONTNEED` 竞态。若待挂钩的辅助业务库（如 `libapp_launcher.so`）早于持有 `madvise` 的运行时库加载，导致 `EnsureMadviseGuard()` 首次返回 `false`，安装状态机**必须保持未完成态等待运行时库加载后重入（绝不可永久置为 `disabled`）**，且须用「快速原子判 `>= 2` + `pthread_mutex_t` 串行化」并在 `dl_iterate_phdr` 之前先检查 `EnsureMadviseGuard()`——严禁用非阻塞 try-CAS 导致并发 `dlopen` 线程在一次回退期间把另一线程的重试信号直接丢弃。
 
 ### 3.2 进程内 ELF PLT/GOT 钩子
 - 通过 `dl_iterate_phdr` 解析 `DT_SYMTAB`/`DT_STRTAB`/`DT_HASH`/`DT_GNU_HASH`/`DT_JMPREL`/`DT_RELA` 定位目标符号的所有重定位槽。
@@ -71,6 +71,8 @@
 - AArch64 直接分支 `B`（`0x14000000`）/ `BL`（`0x94000000`）覆盖 `[-0x8000000, +0x8000000)`。
 - 在目标站点周围按 `±16 MiB .. ±112 MiB` 步进探测 `mmap(hint, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)`，写入模板代码与紧邻配置常量 → `__builtin___clear_cache` → `mprotect(PROT_READ | PROT_EXEC)` 封页（绝不留 `W+X`）。
 - 写目标指令前校验当前页 `PROT_EXEC`、注册 `madvise` 保护、确认当前字等于 `expected`（若已等于 `replacement` 幂等返回）→ `mprotect(prot | PROT_WRITE)` → `__atomic_store_n(target, replacement, __ATOMIC_RELEASE)` → `__builtin___clear_cache` → 恢复原权限（失败时回写 `expected` + 清缓存）。
+- **多站点按页批量写码（`PatchArm64InstructionsBatch`）**：当单个特性需要打入 40–100+ 处 4 字节跳板时，逐点调用单次 `PatchArm64Instruction` 会触发 100+ 次完整 `/proc/self/maps` 内核 VMA 扫描与 ~200 次 `mprotect` TLB shootdown（冷启动耗时 ~100–250 ms）。应提供批量接口：加写码互斥锁一次 → 单遍读取 `/proc/self/maps` 收集全部唯一目标页权限（全部匹配即早停）→ **写码前一次性完成全部位点的 `expected` 校验与保护页预登记** → 按唯一页分组执行单次 `mprotect(RWX) → 原子写入该页全部位点 → __builtin___clear_cache → mprotect(RX)`（HyperOS 4 Home 1036 真机实测：Pad Dock 40 处 + Pad Recents 72 处共 112 处站点 `< 1 ms` 完成）。
+- **启动锁存关闭态免打补丁**：对于 `boot_active` 在进程生命周期内永不翻转的特性（如默认关闭的 Pad Dock 或仅开基础态未开悬浮扩展态），在结构解析与原始字校验、保护盾就绪后直接置位能力掩码并**跳过未激活分组的 `mmap` 与代码补丁**（例如基础态仅打共享前置位点 `B1`，跳过 `B2..B13`），实现默认关闭态零受护页占用与零热路径跳转开销。
 
 ### 3.5 精确 16 字节绝对跳转（`PatchArm64Tail16`）
 - 指令模板：`LDR x0/x16, [PC, #8]; BR x0/x16; .quad bridge_addr`（按位点死亡寄存器选 `x0` 或 `x16`，避免误伤活跃寄存器）。
@@ -99,7 +101,7 @@
    - 对 Binder 断连自愈钩子用 `thread_local bool` 防重入、对非 UI 线程做短切片轮询等待（如 15 ms 切片），并按周期节流触发重连。
 5. **剥离版 Rust 函数中部无状态 4 字节 `B` 绕行（复用原函数 RAII 解锁与析构尾声）**：
    - 当需要拦截 Rust 函数中段的某次状态覆写（例如阻止稀疏回调清空 `TopTaskTracker` 缓存项），但又必须保留函数前半段副作用与 `RwLockWriteGuard` / 栈对象析构时，不必做高侵入的入口 `hookFunc` 重写：可在覆写指令（如 `memmove` 之前）打入单条原子 4 字节近跳 `B` 至近邻 RX 桥接（如 52 B 无状态模板）。
-   - 解析器通过唯一 `.rodata` 日志锚点 + 调用链两端结构核验（如构造函数字段写入偏移 + `drop_in_place<T>` 对 `Option<String>` niche `-1 == None` 的精确判定）零硬编码确认栈上新对象与锁内旧对象布局；桥接在发现应跳过覆写时直接 `B` 跳至原函数已有的 `RwLockWriteGuard` 解锁 + `drop_in_place(new_entry)` 尾声块，不触碰锁状态与前半段投递，且零分配、零全局状态。
+   - 解析器通过唯一 `.rodata` 日志锚点 + 调用链两端结构核验（如构造函数字段写入偏移 + `drop_in_place<T>` 对 `Option<String>` niche `-1 == None` 的精确判定）零硬编码确认栈上新对象与锁内旧对象布局；桥接在发现应跳过覆写前须额外比对 **`display_id` 偏移**（放行跨屏迁移事件，避免吞掉副屏/自由窗口回主屏的状态更新），确认同屏稀疏覆写后再直接 `B` 跳至原函数已有的 `RwLockWriteGuard` 解锁 + `drop_in_place(new_entry)` 尾声块，不触碰锁状态与前半段投递，且零分配、零全局状态。
 
 ---
 
@@ -113,13 +115,14 @@ Android SELinux 策略禁止 `system_server` 与应用进程直接监听或连�
 3. **无信号安全 I/O**：所有 `send`/`recv` 使用 `MSG_NOSIGNAL | MSG_DONTWAIT` 杜绝 `SIGPIPE`，`poll`/`recv`/`send`/`sem_wait` 一律包裹 `EINTR` 重试循环，模块不安装任何进程级 signal handler。
 
 ### 5.2 能力位图、启动锁存引导、`CLOCK_BOOTTIME` 独立租约与热重载无缝续连
-- **启动锁存（Boot-Latched）vs 实时可变拆分**：对于会实例化互斥控制器或系统窗口生命周期的特性（如替换整套 Dock 控制器或创建常驻悬浮窗），严禁在运行中的 Dart 隔离体内混跑两套生命周期；必须在 `libapp.so` 启动隔离体之前，通过同一经认证的系统 Binder 事务执行一次**同步 Pre-Dart 引导查询**（异常/未就绪一律 fail-closed 为 `0`）锁定本进程启动态，并用**成对能力位**区分“已安装支持（`CAP`）”与“本次启动生效（`CAP_ACTIVE`）”，方便 App 侧准确展示“需重启宿主以生效”提示；其余轻量参数（间距、数量、附加图标、材质）及尾声尾调用同步开关仍走策略 socket 实时生效且无需重启。
+- **启动锁存（Boot-Latched）vs 实时可变拆分**：对于会实例化互斥控制器或系统窗口生命周期的特性（如替换整套 Dock 控制器或创建常驻悬浮窗），严禁在运行中的 Dart 隔离体内混跑两套生命周期；必须在 `libapp.so` 启动隔离体之前，通过同一经认证的系统 Binder 事务执行一次**同步 Pre-Dart 引导查询**（仅对 `kChannelNoService` / `kBrokerStatusBusy` 等瞬态竞争做有限重试如最多 3 次、50/100 ms 退避，其余异常一律 fail-closed 为 `0`）锁定本进程启动态，并用**成对能力位**区分“已安装支持（`CAP`）”与“本次启动生效（`CAP_ACTIVE`）”，方便 App 侧准确展示“需重启宿主以生效”提示；其余轻量参数（间距、数量、附加图标、材质）及尾声尾调用同步开关仍走策略 socket 实时生效且无需重启（提交实时子选项时应掩码屏蔽仅重启生效的启动锁存位，避免切换它们时触发无谓的材质刷新）。
 - **跨代向后兼容的选项位裁剪与分层独立 Fail-Closed**：当模块热更新新增高层选项位（如 Phase B 扩展位），而原生宿主尚未重启仍在运行旧版 `.so` 时，Java 协议层在发送前须按当前驻留原生能力位图自动剥离旧 `.so` 未声明的新位，确保旧代的基础实时选项依然干净 ACK 而不触发参数校验拒收。
 - **帧协议与持久保活**：握手 Greeting 携带进程 PID、协议版本与 **能力位图**（仅在每项能力全部解析校验并写码成功后才 release 置位）；支持持久通道与轻量能力确认帧（如 24 B `PING` 帧），避免常规状态查询反复拆建 Binder 通道；若后续晚加载的 `.so` 改变了能力位图，在 ACK 后主动关链触发重握广播新能力。
 - **独立 `CLOCK_BOOTTIME` 租约**：每项功能拥有独立租约（如 45 s），以包含休眠时间的 `CLOCK_BOOTTIME` 计时；超时自动归零关闭策略，防止 `system_server` 异常或模块停用后宿主永久停留在旧策略。
-- **Java 热重载无缝交接**：
+- **Java 热重载无缝交接与防 0 ms 自旋**：
   - 旧代 Java 退场时调用 Broker `stop()`，通过 `Os.shutdown(fd, SHUT_RDWR)` 唤醒阻塞读写、关闭持有的所有 `socketpair`，对交接期的新请求返回明确状态码（如 `STATUS_BUSY` / `STATUS_INACTIVE`）。
   - 原生工作线程侦测断连后关闭旧 FD，按有界退避重试（遇 `STATUS_BUSY` 立即重置为最小退避如 250 ms，上限 1000 ms），退避期间继续执行租约到期检查，并在新代 Java Broker 就绪后自动重连恢复，**全程无需重启原生宿主进程**。
+  - **区分“正常 greeting 探测”与“异常 0 ms 紧循环”**：若 `HandleConnection` 在 greeting 后收到非法被拒请求（`!accepted`）或连续出现多次（如 `>= 4` 次）无任何已接受请求的短命断开（`< 250 ms`），必须回落至指数退避防打爆 `system_server` Binder 线程池；但对于客户端单次正常的“读完 greeting 即关”连通性探测，应保持 `kChannelOk` 立即续连，**切勿**误记为 `greeting failed` 警告或立即施以 250 ms 惩罚。
 
 ### 5.3 热路径零分配、RCU 与日志限频
 - **可变长策略 RCU 读固定**：读者通过 `LDAXR`/`STLXR` 递增活跃读者计数（带 `UINT32_MAX` 饱和检查 + `CLREX`）→ `DMB ISH` → `LDAR` 读不可变快照指针 → 读完后递减；写者预分配新快照（及到期回退快照）→ `__atomic_exchange_n(..., __ATOMIC_SEQ_CST)` + 全栅栏 → 旧快照挂入定长退役链表（上限如 4 个），待 `readers == 0` 惰性回收。
