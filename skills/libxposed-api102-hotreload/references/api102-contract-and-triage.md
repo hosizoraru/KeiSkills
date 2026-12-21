@@ -141,7 +141,7 @@ adb -s "$SERIAL" shell "timeout 15 su -c 'f=\$(ls -1t /data/adb/lspd/log/modules
 adb -s "$SERIAL" shell "timeout 15 su -c '/data/adb/modules/zygisk_lsposed/lspctl --json status && /data/adb/modules/zygisk_lsposed/lspctl --json module show <pkg>'"
 ```
 
-*注*：LSPosed 日志存在中途文件轮转（inode 切换）及偶发非 UTF-8 字节；脚本捕获长窗口时应跟踪 `(inode, offset)`（`exec 3< path`）并用 `errors="replace"` 解码。
+*注*：LSPosed 日志存在中途文件轮转（inode 切换）及偶发非 UTF-8 字节；脚本捕获长窗口时应跟踪 `(inode, offset)`（`exec 3< path`）并用 `errors="replace"` 解码。此外，向 9+ 个常驻宿主并发热重载大体积未混淆 Debug APK（如 `>100 MB`）时，LSPosed 日志守护进程可能短暂丢弃突发中间业务日志（可通过同一宿主进程日志序号后缀的十六进制跳号如 `-22c -> -237` 核实）；此时即便 `Auto hot reload succeeded` 全员通过，强依赖单条业务子串的自动化部署门禁仍可能误判超时回滚。正式热重载验收应优先使用 R8 混淆后的精简 Release APK，排障时对照 `verbose_*.log` 序号跳号区分“日志突发丢行”与真实交接失败（`status=1/4`、`Hot reload deferred`）。
 
 ### 4.2 区分 `status=4 (PROCESS_DIED)` 是否为系统内存回收
 
