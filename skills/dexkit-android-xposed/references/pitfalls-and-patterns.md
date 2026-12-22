@@ -266,8 +266,7 @@ Key properties:
   identical name & parameter types.
 - Walking `current = current.superclass` matches inherited members when DexKit emits a subclass
   descriptor.
-- When OEM symbols are stable and un-obfuscated (e.g., fixed SystemUI class/method names), try
-  direct reflection **first** and call `:resolver` only on miss.
+- When OEM symbols are stable and un-obfuscated (e.g., fixed SystemUI class/method names or non-obfuscated utility gates), try direct reflection **first** (`BYPASSED`, `queries=0`, `bridges=0`, `jniLoads=0`) and call `:resolver` **only** when a specific obfuscated/anonymous class (such as `VirtualPasteEvent$*`) actually drifts. During API 102 `onHotReloaded()`, explicitly preserve `BYPASSED` cache state in `HookHealth` / `handoffBundle` instead of downgrading it to `STALE`/`UNRESOLVED` merely because no `:resolver` descriptor bundle was carried.
 
 ### 4.2 Role-Proof, Tiered & Hintless Matchers
 - **Tiered anchors & strict structural fallback when upstream removes a flag/string**:
@@ -293,10 +292,7 @@ Key properties:
 - **Fail closed with budgets**: cap candidate count (`check(candidates.size <= 64)`) and require
   strict uniqueness (`check(matches.size == 1)`). Distinguish `MISS` vs `UNIQUE` vs `AMBIGUOUS`
   in diagnostics; never blindly take `.first()`.
-- **Match runtime binder/hook constraints**: ensure every constraint assumed at hook/call time
-  (exact parameter types, static vs instance, non-abstract, non-synthetic `modifiers and 0x1000 == 0`,
-  bounded transitive dependency walk) is checked inside the matcher rather than failing later at
-  runtime.
+- **Match runtime binder/hook constraints & preserve safety-critical sibling gates**: ensure every constraint assumed at hook/call time (exact parameter types, static vs instance, non-abstract, non-synthetic `modifiers and 0x1000 == 0`, bounded transitive dependency walk) is checked inside the matcher rather than failing later at runtime. When adding unlock domains into an existing single-bridge APK bundle, bump `SCHEMA_VERSION`, structurally disambiguate non-privileged/non-car methods from safety-critical sibling checks (such as driving-safety `AndroidPadCar` gates), and pair with explicit core-system package hard-protection lists rather than hooking a broad shared helper.
 - **Kotlin / R8 obfuscation quirks**: OEMs frequently obfuscate `kotlin.jvm.internal.Intrinsics`
   simple names; match its namespace + descriptor regex
   (`Lkotlin/jvm/internal/[^;]+;->[^;(]+\(Ljava/lang/Object;Ljava/lang/String;\)V`) instead of
