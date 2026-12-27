@@ -72,9 +72,11 @@ Compose the navigation shell in this exact outer-to-inner layering (verified aga
    - Supplies the leading `backAction(entryKey)` for pushed routes, including tap-to-pop and long-press ancestor jump menu.
 5. **`GlasmioNavigationScaffold(contentBackdrop = navigationBackdrop, motion = headerMotion, header = ..., topBar = if (topTabs) { GlasmioTabBar(...) } else null)`**
    - Owns only shared floating glass toolbar buttons and the adaptive `GlasmioTabBar` slot. It intentionally does **not** draw page titles or shared blur across pages.
-6. **`GlasmioDecoratedNavDisplay(motion, entries, retainedTabKeys, onBack, transitionSpec, popTransitionSpec, predictivePopTransitionSpec)`**
+6. **`GlasmioDecoratedNavDisplay(motion, entries, retainedTabKeys, transitionEffects, onBack, transitionSpec, popTransitionSpec, predictivePopTransitionSpec)`**
    - Maintain one `SnapshotStateList<String>` per top-level tab and decorate each stack independently with `rememberDecoratedNavEntries(..., listOf(rememberSaveableStateHolderNavEntryDecorator()), entryProvider)` so parked tabs keep scroll position and local state.
-   - Root tab switches use `fadeIn() togetherWith fadeOut()`; push/pop transitions use `iosTransitionSpec`, `iosPopTransitionSpec`, and `iosPredictivePopTransitionSpec` with interactive swipe-back.
+   - Drive tab-vs-push `transitionEffects` from Glasmio's authoritative `headerMotion.frame` (`frame.phase != GlasmioNavigationPhase.Idle && frame.operation == GlasmioNavigationOperation.Tab` → `NavDisplayTransitionEffects(enableCornerClip = false, dimAmount = 0f, blockInputDuringTransition = false)`; `Idle` and `Push`/`Pop` → `IosNavigationTransitionEffects`) so tab switches avoid 10% black dimming & input lock without breaking predictive-back corners/dimming on detail pages.
+   - Root tab switches use coordinated crossfade (`fadeIn` / `fadeOut` + optional `headerMotion.frame`-driven subtle directional glide on primary root bodies); push/pop transitions use `iosTransitionSpec`, `iosPopTransitionSpec`, and `iosPredictivePopTransitionSpec` with interactive swipe-back.
+   - Never mix `GlasmioFloatingSearch`'s `searchMorph` with an outer `AnimatedVisibility` on the bottom bar (`activeRoute != SEARCH || searchMorph < 1f` belongs inside, while any selection-mode toolbar swap stays in its own outer `AnimatedVisibility`, and `onItemBoundsChanged` only writes `searchSourceBounds` when settled at `searchMorph == 0f`).
 7. **Per-entry backdrop + body + title**:
    - Wrap each `NavEntry` in `GlasmioBackdropHost(sampledColor = LocalGlassColors.current.groupedBackground)` (or `sampledContent` for wallpaper/hero pages), provide `LocalBlurBackdrop provides modalBackdrop`, attach `Modifier.nestedScroll(navigationScrollState.nestedScrollConnection)` on the active entry only, render `GlasmioPageBody(contentPadding, scrollBarState, topBarBlurProgress = { scrollEdge.value })`, and place **`GlasmioPageTitle(entryKey)` as the last sibling inside the entry's root `Box`** (outside the body's blur/mask layer).
 8. **Floating Bottom Bar (when `!topTabs`)**:
@@ -86,13 +88,13 @@ Compose the navigation shell in this exact outer-to-inner layering (verified aga
 
 ```text
 navigationBackdrop  <-- recorded by GlasmioNavigationScaffold (page content + opaque base)
-  ├── bottomBackdrop = rememberSharedGlassBackdrop(navigationBackdrop, navigationBackdrop)
-  │     └── used by GlasmioNavigationBarWithTrailingItem (outside navigationBackdrop, !topTabs only)
-  └── modalBackdrop = rememberDetachedSharedGlassBackdrop(navigationBackdrop) { true }
-        └── provided via LocalBlurBackdrop for GlasmioAlertDialog, GlasmioBottomSheet, GlasmioMenu
+  └── bottomBackdrop = rememberSharedGlassBackdrop(navigationBackdrop, navigationBackdrop)
+        ├── used by GlasmioNavigationBarWithTrailingItem (outside navigationBackdrop, !topTabs only)
+        └── modalBackdrop = rememberDetachedSharedGlassBackdrop(bottomBackdrop) { true }
+              └── provided via LocalBlurBackdrop for GlasmioAlertDialog, GlasmioBottomSheet, GlasmioMenu
 ```
 
-- Derive `modalBackdrop` directly from `navigationBackdrop` (not `bottomBackdrop`) so modals remain glass-backed on wide/tablet `TopTabs` layouts where no bottom bar is rendered.
+- Always create `bottomBackdrop = rememberSharedGlassBackdrop(navigationBackdrop, navigationBackdrop)` unconditionally (even on wide/tablet `TopTabs` layouts) and pass **that `SharedGlassBackdrop`** to `rememberDetachedSharedGlassBackdrop(bottomBackdrop) { true }`. Passing raw `LayerBackdrop` (`navigationBackdrop`) silently returns the input unchanged because `GlassBackdrop.kt` casts `backdrop as? SharedGlassBackdrop ?: return backdrop`, disabling API 34+ `DeferredDetachedCapture`.
 - Never double-record `navigationBackdrop` inside `GlasmioAdaptiveNavigationScaffold`'s content.
 - Hoist `GlasmioAlertDialog` and `GlasmioBottomSheet` outside `GlasmioDecoratedNavDisplay(retainedTabKeys = ...)` wrapped in **`GlasmioBackdropProvider(modalBackdrop)`** (which supplies `LocalGlassBackdrop`, `LocalControlLensHostBackdrop`, and `LocalBlurBackdrop` together—bare `LocalBlurBackdrop` crashes `GlasmioButton` inside a hoisted sheet with `IllegalStateException`). Keep alerts/sheets composed and toggle their `visible` boolean so cross-window backdrops survive dismissal animations cleanly.
 - Inside retained tabs, always use `collectAsStateWithLifecycle()` rather than `collectAsState()` so parked tabs (`Lifecycle.State.CREATED`) stop collecting hot flows when off-screen.
