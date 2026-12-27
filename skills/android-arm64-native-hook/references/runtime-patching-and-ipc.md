@@ -119,7 +119,9 @@ Android SELinux 策略禁止 `system_server` 与应用进程直接监听或连�
   1. **首次原生握手懒恢复 Broker**：`onSystemServerStarting` 早于 `SystemServer.startOtherServices()` 发布 `LauncherAppsServiceInternal`，而原生宿主冷启动时 `libapp.so` 早于 Dart 注册 `LauncherApps` 回调约 2 s 即发起 Pre-Dart 引导查询。`IPackageManager.onTransact` 拦截到私有事务码时，须先在 `Binder.clearCallingIdentity()` 保护下（认证前务必 `restoreCallingIdentity` 保留真实调用方 UID/PID）按需懒恢复 `LauncherAppsImpl`，必要时在该活进程 Binder 路径兜底 `ActivityThread.getSystemContext()`（**切勿**在 `onSystemServerStarting` 早启动阶段兜底，以免 AMS 未就绪时注册广播失败），使首条引导请求即命中就绪 Broker。
   2. **偏好读取异常禁止静默回落 `0`**：服务端读取 `RemotePreferences` 抛异常时绝不可吞掉并返回 `status=0, options=0`（会伪造“关闭态”永久锁死本次进程生命周期），应记录日志并返回 `STATUS_BUSY` 触发重试。
   3. **C++ 端重试 `STATUS_BUSY` 与 `STATUS_INACTIVE`**：引导调用对 `kChannelNoService`、`kBrokerStatusBusy (2)` 与 `kBrokerStatusInactive (3)` 一并做有限退避重试（如最多 4 次、`50/100/200 ms`，其余异常 fail-closed 为 `0`），同时覆盖冷启动早期握手与 API 102 热重载切换窗口。
-- **跨代向后兼容的选项位裁剪与分层独立 Fail-Closed**：当模块热更新新增高层选项位（如 Phase B 扩展位），而原生宿主尚未重启仍在运行旧版 `.so` 时，Java 协议层在发送前须按当前驻留原生能力位图自动剥离旧 `.so` 未声明的新位，确保旧代的基础实时选项依然干净 ACK 而不触发参数校验拒收。
+- **跨代向后兼容的选项位裁剪、协议降级与状态码隔离**：当模块热更新新增高层选项位（如扩展位或高位数段），而原生宿主尚未重启仍在运行旧版 `.so` 时：
+  1. **状态码严禁混用**：Pre-Dart 同步引导（如 `kind 5 -> 4 -> 2`）必须严格区分 `STATUS_REJECTED (1)`（协议 kind/帧/调用方拒收，允许步进降级）与 `STATUS_BUSY (2)`（前台用户切换瞬态、`/proc` 瞬时 `IOException` 或偏好暂不可读，只退避重试不降级）；切勿把瞬态竞态折算为 `STATUS_REJECTED` 或将 `kBrokerStatusRejected` 误设为 `2`，否则单次瞬态竞态会触发静默降级并在整次进程生命周期丢失新选项位。
+  2. **按进程单调裁剪掩码与重连预算**：Java 协议层对显式缺能力位的新位直接前置剥离；对无独立能力位区分的多代旧宿主（收到 `ack == 1` 并断连），按进程身份 `(pid, startTicks)` 缓存单调递增的裁剪位掩码逐级重连降级，且降级重连获取 socket 须改用完整总预算 `EXCHANGE_BUDGET_MS`（而非较短的首连 `CONNECT_BUDGET_MS`），避免叠合服务端 `PolicyWorker` 退避导致提前超时拖垮同轮其余通道；状态层则识别被降级回执，引导用户重启宿主启用新能力。
 - **帧协议、能力位图上限与持久保活**：握手 Greeting 携带进程 PID、协议版本与 **能力位图**（仅在每项能力全部解析校验并写码成功后才 release 置位；Java 侧有符号 `Int` 能力位图应严格留在 31 个正整数位 `0..30` / `KNOWN <= Int.MAX_VALUE`，保持负数作错误哨兵，满载后若需继续扩展须新增协议扩展字而绝不复用符号位 bit 31，同步将非法掩码单测更新为 `Int.MIN_VALUE`）；支持持久通道与轻量能力确认帧（如 24 B `PING` 帧），避免常规状态查询反复拆建 Binder 通道；若后续晚加载的 `.so` 改变了能力位图，在 ACK 后主动关链触发重握广播新能力。
 - **独立 `CLOCK_BOOTTIME` 租约**：每项功能拥有独立租约（如 45 s），以包含休眠时间的 `CLOCK_BOOTTIME` 计时；超时自动归零关闭策略，防止 `system_server` 异常或模块停用后宿主永久停留在旧策略。
 - **Java 热重载无缝交接与防 0 ms 自旋**：

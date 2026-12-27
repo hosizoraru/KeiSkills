@@ -121,3 +121,7 @@ Dart AOT 不遵循普通 C/C++ 的 AAPCS64 调用约定，以下寄存器具有�
 8. **叶函数浮点早退绕过（严禁篡改兼控原生步长的静态标志）与入口 `null` 早退动作触发**：
    - 放宽动态图标降采样（如 `MamlImageDownsample.rootTargetPxFor`）时，切忌直接改写隔离体静态表中的全局开关（如 `[field_table+0x6ad8]` 可能同时控制 C/FFI `NativeImage` 结构体步长 `0x30` vs `0x28`，篡改会诱发原生越界崩溃）；应核验全部调用方是否以 `fcmp d0, 0.0; b.le <skip>` 判定跳过降采样，在叶函数返回处直接返回 `0.0` 或按倍率缩放 `d0`，做到零原生 ABI 副作用。
    - 拦截动作入口（如全局搜索胶囊 `startGlobalSearchByWindow`）时，先确认全部调用方均接受返回 Dart `null`（`x22`），再在 `.rodata.*` 无帧桥接中以 `ldar` 读开关、原始 AArch64 `svc #0`（`__NR_write = 64`）写 `EFD_NONBLOCK` `eventfd` 唤醒原生线程，随后直接 `mov x0, x22; ret`，全程不建栈帧、不触碰 `sp`、零 C/JNI 调用。
+9. **同帧未装箱栈槽传递、结构体偏移结构化校验与 ARM64 浮点边界**：
+   - 当同一函数中部两个位点需共享上下文而不想引入全局状态（保持可重入与多隔离体安全）时，须先查 `CompressedStackMaps` 确认目标溢出槽为未装箱原始槽（GC 根位图对应位为 `0`），并在生产解析器中结构化校验序言帧大小、依赖槽位的 `ldur`/`stur` 偏移及中间区间零写入；同时**惰性路径（`enabled == 0`）必须在检查开关后再清零栈槽**，避免未启用时改写调用方栈帧。
+   - 桥接中直接按偏移读取外部 Dart 对象字段（如 `GridConfig.cellWidth` `+0x2b` 或 `Size.width/height` `+7/+0xf`）时，必须在解析器中锚定对应 getter 或访问序列结构化校验该偏移（`count == 1`），防止 OEM 结构体新增字段时静默将压缩指针误作 IEEE-754 `double` 读出。
+   - 严守 ARM64 浮点硬件边界：`fmov` 浮点立即数最大仅 `31.0`；`fcmp` 遇 `NaN` 置 `N=0, Z=0, C=1, V=1`（`b.le`/`b.lt`/`b.ne` 跳转而 `b.gt`/`b.ge` 落空），因此在 `b.gt` 或 `fcvtzs` 前必须先校验 `double` 指数 `!= 0x7ff`；将 `double` 打包为 `float32` 存槽前还需额外拒绝 `float32` 溢出指数 `0xff`。
