@@ -297,6 +297,28 @@ Key properties:
   simple names; match its namespace + descriptor regex
   (`Lkotlin/jvm/internal/[^;]+;->[^;(]+\(Ljava/lang/Object;Ljava/lang/String;\)V`) instead of
   hardcoding `Intrinsics.checkNotNullParameter`.
+- **Full R8 class-name obfuscation (e.g., Fold OEM builds) & eager `HostContract` validation**:
+  - When a form-factor APK enables full R8 class renaming (obfuscating internal classes as well as
+    `androidx.lifecycle.MutableLiveData` / `Observer`), replace hardcoded internal class literals
+    with DexKit `2.3.1` `searchPackages(...)` + exact-package checks, pure-metadata parameter-type
+    queries (`paramTypes(..., null, ...)` — avoids full-APK `kMethodUsingString` warmup and cuts
+    cold scan time ~3×), and direct `.invokes` call-graph propagation from uniquely anchored
+    entrypoints.
+  - Validate the entire **`HostContract`** (all reflected host classes' `classLoader === expectedLoader`,
+    package-private constructors via `getDeclaredConstructor(...).apply { isAccessible = true }`,
+    and single-abstract-method callback dispatch by exact `Method` identity) **inside both cache
+    `restore()` and before persisting fresh scan results**. Validating only `reflect()` on restore
+    allows a host-loaded but contract-incompatible cache entry to skip rediscovery and strand the
+    host permanently in a diagnostic fallback.
+  - Exercise obfuscated host contracts in pure JVM tests via a separate-package Java fixture so
+    package-private constructors/classes are genuinely tested against `isAccessible = true` and
+    `IllegalAccessException`.
+- **Negative caching & `SoftReference` for optional host utilities**: when an older OEM build omits
+  an optional utility class completely (e.g., pre-AI-HD-Icon `ThemesFold 80.8.4.0`), cache both
+  positive hits (`SoftReference` inside `WeakHashMap<ClassLoader, Resolution>`, preventing minor-GC
+  thrashing while staying reclaimable) and explicit negative misses (`null`), narrow catch blocks
+  to `ClassNotFoundException` / `LinkageError` / `SecurityException`, and fail closed if a required
+  guard method (such as `isFeatureSupported(Context)`) is missing or ambiguous.
 - **Thread budgeting & coalescing**: call `dex.setThreadNum(1)` inside system processes (`2` max
   for huge app APKs or `:resolver` background scans) and coalesce repeated lifecycle triggers onto
   one pending slot so concurrent `DexKitBridge` scans never race inside the same process.
