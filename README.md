@@ -9,6 +9,7 @@ Shared agent skills maintained as a single source of truth for Android, HyperOS,
 | [`android-arm64-native-hook`](skills/android-arm64-native-hook/) | ARM64 native hooks in Xposed/LSPosed modules: `native_init`, near-`mmap` detours, stripped C++/Rust `.so` hooks, unified Phone/Pad Flutter/Dart AOT `libapp.so` bridges, and Binder `socketpair` IPC across API 102 reloads. |
 | [`android-file-uri-engineering`](skills/android-file-uri-engineering/) | Android file, URI, `ContentProvider`, `MediaStore`, `FileProvider`, clipboard/share staging, single-FD `ImageDecoder`, cache sweeping, and large-file zero-copy/streaming (`SeekableByteChannel`, `ProxyFileDescriptorCallback`, HTTP Range + strong `ETag`) patterns. |
 | [`dexkit-android-xposed`](skills/dexkit-android-xposed/) | LuckyPray DexKit (`org.luckypray:dexkit`) in Android/Xposed modules: `:resolver` isolation, caching, FlatBuffers/hot-reload leak fixes, query optimization, and LGPL 3.0 compliance notes. |
+| [`glasmio-compose-ui`](skills/glasmio-compose-ui/) | iOS 27 Liquid Glass Android Jetpack Compose UI with Glasmio: MeiloX-style composite-build & SFCompose symbol trimming, `GlasmioAdaptiveNavigationScaffold` / `GlasmioNavigationScaffold` / `GlasmioDecoratedNavDisplay` / `GlasmioFloatingSearch`, backdrop ownership, real-device pitfalls, and MIUIX crosswalk. |
 | [`libxposed-api102-hotreload`](skills/libxposed-api102-hotreload/) | `libxposed` API 102 `autoHotReload`: lifecycle contracts, hook retirement, ClassLoader/DEX leak triage (including `FileObserver` multiplexing), and `RemotePreferences` reload diagnostics. |
 | [`miuix-os4-adaptation`](skills/miuix-os4-adaptation/) | HyperOS 4 Glass interface adaptation for Android / Compose Multiplatform using MIUIX: backdrop sampling, chrome/overlays, shared pager transitions across chrome styles, adaptive sheets, and responsive settings/status layouts. |
 | [`miuix-snapshot-migration`](skills/miuix-snapshot-migration/) | Upgrading Gradle Android / CMP projects to newer `compose-miuix-ui` MIUIX snapshots: commit-range audits, Glass migration, shared pager transition verification, and workaround retirement. |
@@ -25,6 +26,7 @@ KeiSkills/
     ├── android-arm64-native-hook/
     ├── android-file-uri-engineering/
     ├── dexkit-android-xposed/
+    ├── glasmio-compose-ui/
     ├── libxposed-api102-hotreload/
     ├── miuix-os4-adaptation/
     ├── miuix-snapshot-migration/
@@ -88,6 +90,7 @@ Supported environment overrides:
 - Third-party upstream skills (such as `miuix-glass-mishka-reference` from `YuKongA/Mishka`) and agent-specific utilities are intentionally excluded from this repository.
 - Referenced upstream projects, specifications, and docs belong to their respective authors and organizations:
   - [`compose-miuix-ui/miuix`](https://github.com/compose-miuix-ui/miuix) (MIUIX)
+  - [`NEORUAA/Glasmio`](https://github.com/NEORUAA/Glasmio) (Glasmio, Apache-2.0)
   - [`LuckyPray/DexKit`](https://github.com/LuckyPray/DexKit) (Kotlin/Java wrapper: Apache 2.0; native `Core/`: LGPL 3.0)
   - [`libxposed`](https://github.com/libxposed) API 102 documentation and source
   - [`wxxsfxyzm/InstallerX-Revived`](https://github.com/wxxsfxyzm/InstallerX-Revived) (GPL-3.0; large-file descriptor, block-cache, and HTTP Range streaming design concepts — check license compatibility before reusing upstream code)

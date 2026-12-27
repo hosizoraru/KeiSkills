@@ -1,0 +1,4 @@
+interface:
+  display_name: "Glasmio Compose UI"
+  short_description: "Build and audit Android Jetpack Compose interfaces with Glasmio (iOS 27 Liquid Glass)"
+  default_prompt: "Use $glasmio-compose-ui to design, migrate, or verify this project's Glasmio Liquid Glass interface."
