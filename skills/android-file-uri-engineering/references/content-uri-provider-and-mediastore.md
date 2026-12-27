@@ -236,3 +236,51 @@ When sweeping app or module staging caches on startup/reload/timer:
   before deleting expired staged files.
 - Enforce both TTL (`RETENTION_MS`) and count cap (`MAX_STAGED_FILES`) so storage never grows
   unbounded.
+
+---
+
+## 8. Cross-Process Background `FileProvider` Handoff & Privileged Share Delegation
+
+### Zero-Main-Process-Wake Background `FileProvider` Handoff (`:bg` -> `:resolver`)
+When two signature-trusted apps exchange binary media (such as `<= 8 MiB` cross-network clipboard
+images) without waking either app's heavy Compose/main UI process:
+- Declare dedicated `FileProvider` subclasses pinned to each app's lightweight background process
+  (`android:process=":bg"` on sender, `android:process=":resolver"` on receiver; `exported="false"`,
+  `grantUriPermissions="true"`, minimal `<cache-path>` allowlist, `.nomedia` in staging dirs).
+- Never serialize raw image bytes into a Binder `Bundle` (1 MiB transaction limit + OOM risk).
+  Stage atomically (`.tmp` -> `renameTo`) in the sender's `:bg` cache, grant read permission only
+  to the verified target package (`FLAG_GRANT_READ_URI_PERMISSION`), pass the `content://` URI
+  over Binder, and revoke the URI grant + delete the sender's transient file in a `finally` block
+  as soon as the receiver's `call()` returns.
+- Override `FileProvider.getType(uri)` explicitly for `.png`, `.jpg`/`.jpeg`, `.webp`, and `.heic`
+  so Android never falls back to `application/octet-stream` when MIME tables omit newer extensions.
+- Validate magic bytes on **both** sender and receiver (rejecting SVG, HTML, and truncated/unknown
+  headers) and enforce an explicit byte cap while streaming so malformed payloads cannot exhaust
+  disk or memory.
+
+### `Binder.clearCallingIdentity()` Inside `ContentProvider.call()`
+Inside a receiving `ContentProvider.call()`, Binder executes with the remote caller's UID:
+```kotlin
+val callerPackages = enforceAuthorizedCaller()
+val token = Binder.clearCallingIdentity()
+try {
+    val stagedUri = stager.stageAndPublishToClipboard(context, sourceUri, mimeType)
+    // opens sourceUri via acquireUnstableContentProviderClient + calls ClipboardManager.setPrimaryClip
+} finally {
+    Binder.restoreCallingIdentity(token)
+}
+```
+- Always clear calling identity **after** verifying caller signature/permission and **before**
+  calling `acquireUnstableContentProviderClient` or `ClipboardManager.setPrimaryClip`, so URI
+  grant verification and clipboard attribution run under the receiving app's own UID/package.
+- On the receiver side, retain staged clipboard images behind a bounded cache (e.g., max 3 files,
+  10-minute TTL) and call `revokeUriPermission` before deleting expired files.
+
+### Zero-Copy Share Delegation from Privileged System Share Hosts
+Inside privileged share hosts (such as `com.android.intentresolver`), avoid duplicating shared
+files into an intermediate cache when forwarding to a trusted companion app:
+- Build the target `ACTION_SEND` / `ACTION_SEND_MULTIPLE` intent carrying the original `clipData`
+  and `FLAG_GRANT_READ_URI_PERMISSION`.
+- Launch via `Activity.startActivityAsCaller(intent, options, ignoreTargetSecurity = true, userId)`
+  so the system grants the companion direct read access to the originating app's `content://` URIs
+  with zero extra disk copies and without triggering cross-caller permission denials.
