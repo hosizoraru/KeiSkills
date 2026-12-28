@@ -89,8 +89,8 @@ description: >-
   - 模块自有 JNI 库只使用标准 `System.loadLibrary(...)`（由框架处理模块 `ClassLoader` 与 `system_server` 库目录），不自行拼接 `nativeLibraryDir` 路径，也不在退场时调用 `dlclose`。
   - `onHotReloading()` 返回 `true` 前必须停止所有模块 native 工作线程、注销 native 回调、清空缓存的 OEM 函数指针与对模块类的 JNI 全局引用。
 - **Java 宿主与常驻 Native 进程解耦通信**（例如 `system_server` ↔ 注入了原生 `.so` 的目标进程之间的 socket 通道）：
-  - Java 侧关闭准入并调用 `Os.shutdown(fd, SHUT_RDWR)` 立即唤醒对端阻塞读写，将真正 `close()` 排入有序关停队列并等线程退出；
-  - 常驻 native 侧捕获断开并在保活窗口内按指数退避重连新代 Java 宿主，无需重启 native 宿主即可完成 Java 热重载。
+  - Java 侧关闭准入时在锁内清空 `latestChannel` 并调用 `Os.shutdown(fd, SHUT_RDWR)` 立即唤醒对端阻塞读写，将真正 `close()` 排入有序关停队列并等线程退出；`resyncEpoch` 跨同代拒绝热重载回滚后的 `Broker.start()` 保持严格单调递增（不归零），避免旧/新 epoch 碰撞跳过重同步；
+  - 优先采用连接生命周期租约（在线期零被动过期、`poll(-1)` 休眠；断连挂短时 `CLOCK_MONOTONIC` 宽限如 10s，API 102 热重载窗口内零闪烁，真失联仍快速 fail-closed 撤销）；常驻 native 侧在断连后按有界退避重连新代 Java 宿主，并严格区分协议不兼容 `STATUS_REJECTED (1)`（允许向旧版 v1 Java 降级）与瞬态竞态 `STATUS_BUSY (2)`（仅重试不降级），无需重启 native 宿主即可完成新旧双向混跑热重载。
 - **Native 字节实际变更时**：必须按递增 `versionCode` 安装后重启目标原生进程（或整机），并校验 `/proc/<pid>/maps` 映射无 `(deleted)` 且为新 APK inode，绝不宣称 Java 热重载已更新 native `.so`。
 
 ---
