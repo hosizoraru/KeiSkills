@@ -114,7 +114,7 @@ Android SELinux 策略禁止 `system_server` 与应用进程直接监听或连�
 2. **对端验身**：原生端拿到 FD 后必须校验 `SO_PEERCRED`（`uid == 1000`）与 `SO_PEERSEC`（如 `"u:r:system_server:s0"`），任意不符立即关 FD 拒绝通信。
 3. **无信号安全 I/O**：所有 `send`/`recv` 使用 `MSG_NOSIGNAL | MSG_DONTWAIT` 杜绝 `SIGPIPE`，`poll`/`recv`/`send`/`sem_wait` 一律包裹 `EINTR` 重试循环，模块不安装任何进程级 signal handler。
 
-### 5.2 能力位图、启动锁存引导、`CLOCK_BOOTTIME` 独立租约与热重载无缝续连
+### 5.2 能力位图、启动锁存引导、连接生命周期租约（v2）与热重载无缝续连
 - **启动锁存（Boot-Latched）vs 实时可变拆分与冷启动首启引导**：对于会实例化互斥控制器或系统窗口生命周期的特性（如替换整套 Dock 控制器或创建常驻悬浮窗），严禁在运行中的 Dart 隔离体内混跑两套生命周期；必须在 `libapp.so` 启动隔离体之前，通过同一经认证的系统 Binder 事务执行一次**同步 Pre-Dart 引导查询**锁定本进程启动态，并用**成对能力位**区分“已安装支持（`CAP`）”与“本次启动生效（`CAP_ACTIVE`）”，方便 App 侧准确展示“需重启宿主以生效”提示；其余轻量参数（间距、数量、附加图标、材质）及尾调用同步开关仍走策略 socket 实时生效且无需重启（提交实时子选项时应掩码屏蔽仅重启生效的启动锁存位，避免切换它们时触发无谓的材质刷新）。冷启动首启必须堵死三处竞态：
   1. **首次原生握手懒恢复 Broker**：`onSystemServerStarting` 早于 `SystemServer.startOtherServices()` 发布 `LauncherAppsServiceInternal`，而原生宿主冷启动时 `libapp.so` 早于 Dart 注册 `LauncherApps` 回调约 2 s 即发起 Pre-Dart 引导查询。`IPackageManager.onTransact` 拦截到私有事务码时，须先在 `Binder.clearCallingIdentity()` 保护下（认证前务必 `restoreCallingIdentity` 保留真实调用方 UID/PID）按需懒恢复 `LauncherAppsImpl`，必要时在该活进程 Binder 路径兜底 `ActivityThread.getSystemContext()`（**切勿**在 `onSystemServerStarting` 早启动阶段兜底，以免 AMS 未就绪时注册广播失败），使首条引导请求即命中就绪 Broker。
   2. **偏好读取异常禁止静默回落 `0`**：服务端读取 `RemotePreferences` 抛异常时绝不可吞掉并返回 `status=0, options=0`（会伪造“关闭态”永久锁死本次进程生命周期），应记录日志并返回 `STATUS_BUSY` 触发重试。
@@ -123,7 +123,21 @@ Android SELinux 策略禁止 `system_server` 与应用进程直接监听或连�
   1. **状态码严禁混用**：Pre-Dart 同步引导（如 `kind 5 -> 4 -> 2`）必须严格区分 `STATUS_REJECTED (1)`（协议 kind/帧/调用方拒收，允许步进降级）与 `STATUS_BUSY (2)`（前台用户切换瞬态、`/proc` 瞬时 `IOException` 或偏好暂不可读，只退避重试不降级）；切勿把瞬态竞态折算为 `STATUS_REJECTED` 或将 `kBrokerStatusRejected` 误设为 `2`，否则单次瞬态竞态会触发静默降级并在整次进程生命周期丢失新选项位。
   2. **按进程单调裁剪掩码与重连预算**：Java 协议层对显式缺能力位的新位直接前置剥离；对无独立能力位区分的多代旧宿主（收到 `ack == 1` 并断连），按进程身份 `(pid, startTicks)` 缓存单调递增的裁剪位掩码逐级重连降级，且降级重连获取 socket 须改用完整总预算 `EXCHANGE_BUDGET_MS`（而非较短的首连 `CONNECT_BUDGET_MS`），避免叠合服务端 `PolicyWorker` 退避导致提前超时拖垮同轮其余通道；状态层则识别被降级回执，引导用户重启宿主启用新能力。
 - **帧协议、能力位图上限与持久保活**：握手 Greeting 携带进程 PID、协议版本与 **能力位图**（仅在每项能力全部解析校验并写码成功后才 release 置位；Java 侧有符号 `Int` 能力位图应严格留在 31 个正整数位 `0..30` / `KNOWN <= Int.MAX_VALUE`，保持负数作错误哨兵，满载后若需继续扩展须新增协议扩展字而绝不复用符号位 bit 31，同步将非法掩码单测更新为 `Int.MIN_VALUE`）；支持持久通道与轻量能力确认帧（如 24 B `PING` 帧），避免常规状态查询反复拆建 Binder 通道；若后续晚加载的 `.so` 改变了能力位图，在 ACK 后主动关链触发重握广播新能力。
-- **独立 `CLOCK_BOOTTIME` 租约**：每项功能拥有独立租约（如 45 s），以包含休眠时间的 `CLOCK_BOOTTIME` 计时；超时自动归零关闭策略，防止 `system_server` 异常或模块停用后宿主永久停留在旧策略。
+- **从固定 45 s `CLOCK_BOOTTIME` 轮询升级为连接生命周期租约（v2，根治深睡与 OEM 冻结误刷新）**：
+  - **为什么固定窗口轮询 + `CLOCK_BOOTTIME` 会在真机失效**：Java `Handler.postDelayed` 走 `uptimeMillis`（深睡暂停），而 `CLOCK_BOOTTIME` / `elapsedRealtime` 深睡照走，导致每次深睡 >45 s 唤醒即全量撤销与刷新；即便只改为 `CLOCK_MONOTONIC`，白天用户切到其他应用 >45 s 时 SoC 清醒且 OEM 后台冻结（如 HyperOS Greezer / `cgroup.freeze`）冻结宿主进程，Java 15 s 心跳向冻结 socket 写包仍会撞 `IO_TIMEOUT_MS` 超时、拆毁健康 `socketpair` 并将同值续租标脏（真机日志中可引发日均 350–440 次全量图标刷新）。
+  - **零新位图、零 SELinux 改动的协议协商**：严禁占用 `greeting[3]` 符号位 bit 31 或修改 `protocolVersion`。直接在既有频道申请 Binder 事务 `words[3]` 中分配与引导/动作事务全局互斥的 profile 值（如 `1` = 遗留 v1、`7` = `V2_CLEAN` 策略未撤销重连、`8` = `V2_NEEDS_RESYNC` 首连或 `RevokeAll()` 后重同步）。
+    - **双向 API 102 混跑兼容**：新 `.so` 遇旧 Java 返回 `STATUS_REJECTED (1)` 时仅在明确拒收时降级回 `1` 并为已开启特性补挂 45 s v1 过期；新 Java 收到瞬态用户切换或 `/proc` `IOException` 必须返回 `STATUS_BUSY (2)`，防止 v2+v2 被瞬态竞态永久误降为 v1 轮询。无任何原生能力的 status-only 宿主（`GreetingCapabilities() == 0`）固定走 v1 (`1`)，避免因无持久确认能力而在 `V2_NEEDS_RESYNC` 上无限递增 epoch 空转。
+  - **v2 在线态零被动过期、`poll(-1)` 溢出安全与懒加载 `eventfd` 唤醒**：
+    - 建连期所有特性与 RCU deny-list 的被动 `expires_at` 置 `0`（仍须预分配 RCU `expiration` 回退快照保证 OOM 安全撤销）；`WaitForFd` 使用显式 `has_deadline` 标志，无定时任务且 `retired == nullptr` 时传 `timeout = -1` 进入 `poll` 休眠（**严禁**传 `UINT64_MAX` 进 `(wake - now + 1ms - 1)/1ms`，并须对 `INT_MAX` 做饱和截断与 `NowMonotonicNs() == 0` 保护）。
+    - 懒加载 `.so`（如 `librust_maml_sdk.so`）晚于主镜像安装新 hook 并重调 `StartNativeMonetPolicyServer()` 时，向已并入 `WaitForFd` 的专用 `EFD_NONBLOCK | EFD_CLOEXEC` `eventfd` 写 1 唤醒 `poll(-1)`，检测 `GreetingCapabilities() != advertised_capabilities` 即无退避断开重连广播新能力位；Java 侧记录每进程已观测能力位图，对新增能力位 `(newCaps and prevCaps.inv())` 仅增量补发对应频道（且缺失懒加载能力位时不提前 park 连接）。
+  - **断连 10 s `CLOCK_MONOTONIC` 宽限与严格 fail-closed**：
+    - `POLLHUP` / EOF / I/O 错断连时不立刻撤销（API 102 Java 热重载与瞬态 Greezer 重连全程零闪烁），仅当存在活跃策略时挂 `10 s` `CLOCK_MONOTONIC` 宽限计时器；重连并收到首个已接受命令（含轻量 `AdoptChannel` + `confirmCapabilities` 确认帧，须在 Broker `PENDING_TTL_MS` 如 5 s 内接管以免退化为 5 s 定时风暴）即取消宽限并清 `needs_resync`。
+    - 宽限超时立刻执行 `RevokeAll()`（撤全部特性 + 发布预分配 RCU 过期快照 + 置 `needs_resync = true`），且宽限在请求分发临界点到期时直接关闭 socket、**绝不回发 `ACK=1`**（避免触发旧宿主选项降级剥离掩码）。
+  - **Java 停掉空载 15 s 心跳后的 4 项事件驱动闭环**：
+    1. 仅在遗留 v1、Monet/传输待重试、任一 `RemotePreferences` 尚未连通或存在脏材质时才调度 `heartbeat`；v2 全就绪空载后彻底停止 15 s 定时轮询。
+    2. 同值未过期续租写超时（`!old.isExpired(started) && isSameValue(old.value, value)`）不得置 `dirty = true`；Broker `resyncEpoch` 跨 `start()` 严格单调递增且 `stop()` 清空 `latestChannel`，杜绝拒绝热重载回滚后的 epoch 碰撞。
+    3. 协议层显式回调 `onUnsupportedCapability` 区分“真的缺能力位”与“读完 greeting 后写前超时/取消”，防止后者把脏材质永久丢弃；同步周期内遇到 `OperationCanceledException` / `WriteFailed` / `SelectionChanged` / 异常必须保持重试置位。
+    4. 撤销通道（`withdraw()`）瞬态失败时保留既有已复位进程记录（避免下次幂等关闭误报 `Restored` 触发全量刷新），同时在未确认撤销且存在活跃策略或传输失败时返回 `NativeUnavailable` 驱动退避重试且不提前抹除系统归属标记。
 - **Java 热重载无缝交接与防 0 ms 自旋**：
   - 旧代 Java 退场时调用 Broker `stop()`，通过 `Os.shutdown(fd, SHUT_RDWR)` 唤醒阻塞读写、关闭持有的所有 `socketpair`，对交接期的新请求返回明确状态码（如 `STATUS_BUSY` / `STATUS_INACTIVE`）。
   - 原生工作线程侦测断连后关闭旧 FD，按有界退避重试（遇 `STATUS_BUSY` 立即重置为最小退避如 250 ms，上限 1000 ms），退避期间继续执行租约到期检查，并在新代 Java Broker 就绪后自动重连恢复，**全程无需重启原生宿主进程**。

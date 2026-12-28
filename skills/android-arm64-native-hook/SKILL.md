@@ -58,7 +58,7 @@ description: >-
 | OEM 小版本更新后部分功能静默归零或解析拒接 | ① AOT 内联预算拐点改变函数体/调用偏移；② 对象池 `ADD+LDR` 漏掩码低 12 位 `LDR`；③ 多尾跳转共享桩仅归一第一条；④ 候选数撞上限 | 先用未改基线跑离线矩阵 + `.gnu_debugdata` 符号差分定位真实偏移，按 [references/binary-contracts-and-verification.md](./references/binary-contracts-and-verification.md) 修复掩码、去重计数或结构解析，绝不靠盲目堆变体硬凑。 |
 | Dart 隔离体偶发崩溃、野指针或 `RawImage` 已释放抛错 | ① 汇编桥接在未证明安全的位点破坏 `x15`/`x22`/`x26`/`x27`/`x28` 或 `NZCV`；② 伪造栈帧或跨 Dart 调用未把年轻对象放入真实 GC 根槽；③ OEM 缓存共享未克隆包装器 | 对照 [references/dart-aot-arm64-abi.md](./references/dart-aot-arm64-abi.md) 检查 `CompressedStackMaps` 根位图、TLAB `< end` 与全字初始化、以及尾跳死亡寄存器证明。 |
 | 宿主冷启动卡顿或 5s Input ANR（主线程卡在 `dlopen`） | ① 多模块重复全段扫描 `.text` 或逐字查找函数尾；② 100+ 位点逐一 `PatchArm64Instruction` 引发百次 `/proc/self/maps` 解析与 `mprotect`；③ 关闭态仍盲打几十处跳板或撞破 `kMaxProtectedPages` | 合并为单遍 `VerifiedDartImage` + 共享 `Arm64DartEntryIndex`（以 `O(log N)` 索引求函数尾 + 单检精确 `BL` 比对）+ 按页合并的 `PatchArm64InstructionsBatch`（保护页上限 512）；启动锁存关闭态免打补丁；重操作与 IPC 移入特化后的独立工作线程。 |
-| `system_server` API 102 热重载后，原生宿主功能失效或状态查询永久失联 | Java 侧退场关闭了旧 `socketpair` 或返回 `STATUS_BUSY`，原生工作线程未正确指数退避重连，或租约未按 `CLOCK_BOOTTIME` 管理 | 原生 IPC 工作线程在断连/忙态下以有界退避重连新代 Java Broker，校验 `SO_PEERCRED` + `SO_PEERSEC`，并在断连期间维持独立租约自动到期安全降级。 |
+| `system_server` API 102 热重载后，原生宿主功能失效、深睡/后台冻结后高频误撤销或状态查询失联 | ① 旧版固定 45s `CLOCK_BOOTTIME` 租约 + `Handler` 15s 心跳在深睡（`uptimeMillis` 暂停）与 OEM 冻结（如 HyperOS Greezer）期间高频误超时；② Java 退场关旧 `socketpair` 后未妥善区分 `STATUS_BUSY`/`STATUS_REJECTED` 或未用连接态租约 | 升级为 **v2 连接生命周期租约**：建连期零被动过期、`WaitForFd` 显式无截止 `poll(-1)` + 懒加载 `eventfd` 唤醒、Java 空载停心跳；断连挂 `10s` `CLOCK_MONOTONIC` 宽限（热重载/瞬态冻结零闪烁，真断连 10s 内 fail-closed `RevokeAll()`），旧代双向降级兼容 v1。详见 [references/runtime-patching-and-ipc.md](./references/runtime-patching-and-ipc.md)。 |
 | 重启设备后，启动锁存（Boot-Latched）特性首启不生效、手动重启一次宿主才恢复 | `onSystemServerStarting` 早于 `LauncherAppsService` 发布；宿主 `libapp.so` 早于注册回调即发 Pre-Dart 引导事务，Broker 尚未启动返回 `STATUS_INACTIVE (3)` 且 C++ 未重试该状态，或偏好异常被静默折算为 `0` | 私有 Binder `onTransact` 先清身份懒恢复服务/兜底 `systemContext` 并还原调用方身份再验权；偏好异常记日志返 `STATUS_BUSY`；C++ 同时对 `STATUS_BUSY` 与 `STATUS_INACTIVE` 做有限退避重试。 |
 | App 内点击重启宿主后一直卡在“等待响应/接收”，切回宿主再回 App 才恢复 | ① 状态探针比新进程材质同步早数毫秒返回，首份报告带新 PID 但材质 ACK 全为 `null`；② 客户端 `isSettled` 在 `UNAVAILABLE` 或未收齐 ACK 时误判收敛提前退出重试；③ 页面轮询随后休眠 30s 且缺乏后台唤醒兜底 | 状态探针观测到新进程或脏变更时在同条持久通道先同步材质再回报；App 强校验新 `(pid, startTicks)` 与全项 ACK + 退避轮询唤醒；重启广播 1.8s 后仍无新进程时后台轻触宿主 Provider 兜底拉起。 |
 | 同库新增 Hook 后，原本正常的旧模块解析突然失败 | 新模块在旧模块扫描 `libapp.so` 之前就改写了共享代码页 | 拆分为两阶段：在原始只读镜像上统一完成所有模块 `Prepare` 发现，再按固定顺序安装补丁。 |
@@ -76,7 +76,7 @@ description: >-
    - 必须用模式表时，区分**完整样本库**与**最小生成集**（刻意留出若干版本验证泛化），并建立字节级重生成门禁与独立符号预言机对照。
 3. **安全构筑、写码与跨进程通信**：
    - 编译开启 `-fno-exceptions -fno-rtti -fno-threadsafe-statics -fvisibility=hidden -mbranch-protection=standard -Wall -Wextra -Werror`，链接用 `exports.map` 仅导出 `native_init` 并启用 `-Wl,--gc-sections -Wl,-z,relro -Wl,-z,now`。
-   - 所有补丁先护页再写码、写后清 I-cache、全项验证通过后才置位 `installed` 能力位；所有功能默认关闭，通过 Binder 传递的双向认证 `socketpair` 与 `CLOCK_BOOTTIME` 独立租约受控开启。
+   - 所有补丁先护页再写码、写后清 I-cache、全项验证通过后才置位 `installed` 能力位；所有功能默认关闭，通过 Binder 传递的双向认证 `socketpair` 与连接生命周期策略租约（v2 在线零被动过期 + 断连 10s `CLOCK_MONOTONIC` 宽限 fail-closed 撤销，向后兼容旧版 v1 `CLOCK_BOOTTIME` 租约）受控开启。
 4. **三层验证金字塔**：
    - **L1 主机 C++**：`-Werror` + ASan/UBSan/TSan + 单字/字段变异拒绝 + 复制函数到填充区验证歧义拒绝 + 5 类内部入边注入 + 保护页越界 + 回滚失败模拟 + **跨模块零位点重叠校验** + 分层子能力独立 fail-closed 探针 + **正重定位自证**（证明零硬编码 RVA/CID/哈希）。
    - **L2 链接态 ARM64**：用 Unicorn / Capstone 或 ARM64 原生主机直接执行未剥离 Release `.so` 桥接机器码，并校验打入签名 APK 内的剥离 `.so` 与受测未剥离 `.so` 的 `.text` 与无重定位 `.rodata.*` 桥接段 SHA-256 完全一致。
