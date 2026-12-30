@@ -93,7 +93,7 @@ debugging (KeiMi) and large-file zero-copy/streaming patterns (InstallerX-Revive
 | Symptom | Likely Root Cause | First Check & Fix |
 | --- | --- | --- |
 | `FileUriExposedException` on copy / share | Raw `file://` passed to `ClipData.newUri` or `Intent` | Resolve published `content://media` (`IS_PENDING == 0`) or stage through `FileProvider`; enforce `scheme == "content"` guard. |
-| Paste / MiLink / receiver gets empty or unreadable image right after capture | MediaStore row still has `IS_PENDING = 1` | Gate direct URI exposure on `IS_PENDING == 0` (or OEM published flag), or stage owner-readable copy. |
+| Paste / MiLink / receiver gets empty or unreadable image right after capture | MediaStore row still has `IS_PENDING = 1` (e.g. during screenshot floating preview) | Combine owner-side instant publish (`IS_PENDING = 0`) when enabled with a publisher-side pending gate (fail-open on 0-row initial query, `ContentObserver` wait + timestamp-verified native-message replay, drop confirmed-deleted rows). |
 | Host process dies right after reading a third-party `content://` URI | Stable `ContentResolver.open*` client crashed with remote provider | Switch to `acquireUnstableContentProviderClient` + `openAssetFile` + `client.close()` in `finally`. |
 | `SecurityException: Permission Denial / grantUriPermission / not exported` | Missing `FLAG_GRANT_READ_URI_PERMISSION`, revoked ephemeral `FileProvider` grant, or package visibility block | Classify explicitly; never copy third-party ephemeral `FileProvider` URIs without staging/delegation. |
 | Work-profile / dual-app photo rejected by URI validator | Authority hardcoded to `"media"` | Accept `authority == "media" || Regex("[0-9]+@media").matches(authority)`. |

@@ -81,6 +81,28 @@ fun isReadablePublishedMediaUri(context: Context, uri: Uri): Boolean {
   pending URI via `openInputStream`/`openAssetFile` to stage a private `FileProvider` copy if
   needed, while other apps cannot read the pending row directly until `IS_PENDING == 0`.
 
+### Dual-Layer Guard Against Floating-Preview / Pending-Media Clipboard Races
+When OEM screenshot or capture flows write a MediaStore URI to the clipboard while keeping
+`IS_PENDING = 1` until a floating preview dismisses (causing remote cross-device paste targets to
+report "source file deleted" or 0 bytes):
+1. **Owner-side instant publish (fast path)**: when the capture owner already supports an
+   immediate-publish allowlist/flag (clearing `IS_PENDING = 0` before writing to clipboard) and the
+   user has enabled cross-device clipboard sync, enable immediate publication at the source so remote
+   paste succeeds instantaneously while the preview is still on screen.
+2. **Publisher-side pending gate (universal fallback)**: at the outgoing sync publisher, query
+   `IS_PENDING` via `acquireUnstableContentProviderClient` before dispatching:
+   - **Fail-open on 0-row initial queries (`treatMissingAsDeleted = false`)**: scoped storage or
+     cross-user MediaProvider visibility can return 0 rows for a valid URI owned by another user;
+     never silently drop an initial publish solely on an empty cursor.
+   - **Wait & replay safely when `IS_PENDING == 1`**: register a bounded-timeout `ContentObserver`
+     for the pending URI; once `IS_PENDING` flips to `0`, verify the clip's `ClipDescription.timestamp`
+     still matches the current clipboard (preventing stale replays from overwriting newer clips),
+     and re-dispatch through the host's native handler message `what` rather than posting a module
+     lambda (keeping API 102 hot reload clean).
+   - **Drop truly deleted pending items**: if a previously confirmed `IS_PENDING == 1` row disappears
+     during wait and the clip holds no other valid items, drop the outgoing publish rather than
+     notifying remote peers with a dead URI.
+
 ---
 
 ## 3. Resolving `file://` Back to Published `content://media` + Path Unification

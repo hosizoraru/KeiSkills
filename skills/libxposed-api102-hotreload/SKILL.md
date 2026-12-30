@@ -55,7 +55,9 @@ description: >-
    - 可选作用域必须在 `scope.list` 静态声明，并在运行时用 `XposedService.requestScope` / `removeScope` 按需管理，避免长期挂起被冻结的可选后台 App 拖慢整轮交接。
 2. **被动哨兵 O(1) 退场与作用域隔离**：
    - `onModuleLoaded()`、`onPackageReady()`、`onHotReloaded()` 与退场路径先按包/进程分类，被动子进程绝不安装 Hook、绝不分配运行时状态、绝不 `detach()`，在 `onHotReloading()` 直接 O(1) 返回 `true`。
-   - `moduleApplicationInfo.nativeLibraryDir` 等可选字段一律按可空处理；各作用域 owner 惰性构造，清理时只遍历已实例化对象，绝不反向构造未激活的 owner。
+   - `moduleApplicationInfo.nativeLibraryDir` 等可选字段一律按可空处理；入口类（`XposedModule`）上的 coordinator / registry / startup / health 等所有重成员及各作用域 owner 一律 `by lazy` 惰性构造并配可空 backing 引用，清理时只遍历已实例化对象，绝不反向构造未激活的 owner（避免被动哨兵在初始化或退场期误触发重构造/元数据访问）。
+   - **禁止嵌套延迟初始化**：已被顶层 `HostStartupDeferredInitializer` 调度到后台延迟初始化的宿主，其内部生命周期不得再二次嵌套一层延迟初始化队列，确保 `onHotReloading()` 的排空边界单一且可预测。
+   - **API 102 `void` 拦截钩子必须返回 `null`**：拦截 `void` 宿主方法且跳过 `chain.proceed()` 时，hooker 必须显式返回 `null`（不可返回 `Unit` 或非空对象，避免 ART 返回值类型异常）。
 3. **可逆两阶段退场（`prepare` → `saveState` → `commit`）**：
    - **进入 `prepare`**：用带计数器的可重入调用屏障（`HookHotReloadCallGate`：锁 + 条件变量等待 `activeCalls == 0`，不可用裸 `@Volatile Boolean` 替代）关闭新 Hook 准入并排空在途调用；可逆注销 listener/receiver/observer，并同时记录“退役前归属 + 注销已尝试”双维度；中断并有界等待工作线程与主线程回调排空（若当前就在主线程回调中，直接 fail-fast 返回 `false`，绝不阻塞 Looper）。
    - **严禁 AB-BA 锁反转**：在持准入监视器锁期间严禁调用 `unregisterOnSharedPreferenceChangeListener`、`unregisterReceiver` 或导出状态；必须先在锁内关闭准入并取快照，释放锁后再执行注销与导出。
