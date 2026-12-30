@@ -55,7 +55,7 @@ description: >-
    - 可选作用域必须在 `scope.list` 静态声明，并在运行时用 `XposedService.requestScope` / `removeScope` 按需管理，避免长期挂起被冻结的可选后台 App 拖慢整轮交接。
 2. **被动哨兵 O(1) 退场与作用域隔离**：
    - `onModuleLoaded()`、`onPackageReady()`、`onHotReloaded()` 与退场路径先按包/进程分类，被动子进程绝不安装 Hook、绝不分配运行时状态、绝不 `detach()`，在 `onHotReloading()` 直接 O(1) 返回 `true`。
-   - `moduleApplicationInfo.nativeLibraryDir` 等可选字段一律按可空处理；入口类（`XposedModule`）上的 coordinator / registry / startup / health 等所有重成员及各作用域 owner 一律 `by lazy` 惰性构造并配可空 backing 引用，清理时只遍历已实例化对象，绝不反向构造未激活的 owner（避免被动哨兵在初始化或退场期误触发重构造/元数据访问）。
+   - `moduleApplicationInfo.nativeLibraryDir` 等可选字段一律按可空处理；更佳实践是将 `java_init.list` 入口类拆分为**钉入主 `classes.dex`（startup-prof）的超薄零分配被动壳** + 首次命中活跃宿主才懒加载的 `ActiveModuleHost`，入口类及各作用域 owner 均 `by lazy` 惰性构造并配可空 backing 引用，清理时只遍历已实例化对象，显著压缩被动哨兵热重载字节码加载窗并降低 HyperOS `umms_selfcheck` 撞杀概率。
    - **禁止嵌套延迟初始化**：已被顶层 `HostStartupDeferredInitializer` 调度到后台延迟初始化的宿主，其内部生命周期不得再二次嵌套一层延迟初始化队列，确保 `onHotReloading()` 的排空边界单一且可预测。
    - **API 102 `void` 拦截钩子必须返回 `null`**：拦截 `void` 宿主方法且跳过 `chain.proceed()` 时，hooker 必须显式返回 `null`（不可返回 `Unit` 或非空对象，避免 ART 返回值类型异常）。
 3. **可逆两阶段退场（`prepare` → `saveState` → `commit`）**：
@@ -71,6 +71,7 @@ description: >-
 5. **`savedInstanceState` 严格 ClassLoader 中立**：
    - 传给 `HotReloadingParam.setSavedInstanceState()` 的对象图**只能**包含引导类加载器（Bootstrap ClassLoader）类型（如原始类型、`String`、`Bundle`、`Object[]`、`WeakReference`/`PhantomReference`、`ReferenceQueue`、平台 `DexFile`、宿主 `ClassLoader`）。
    - 恢复端校验精确类身份（`obj.javaClass === WeakReference::class.java` / `Array<Any?>::class.java`），严禁将模块自定义类、匿名 lambda、枚举或模块 `Parcelable` 跨代保存。
+   - **跨代描述符 `handoffBundle` 必须双键门控**：任何宿主通过 `savedInstanceState` 复用上一代的解析器 `handoffBundle` 时，必须同时校验 `hostVersionCode` **与显式 `bundleSchemaVersion`**；若只核对 `hostVersionCode`，新版修复扫描器或升级 Schema 后仍会静默复用旧代不完整/降级 Bundle 而跳过 `:resolver`。
 6. **线程、协程、本地存储与系统缓存防泄漏基线**：
    - 所有模块自建 `Thread` / `HandlerThread` / 线程池工厂必须设置 `isDaemon = true` 且 **`contextClassLoader = ClassLoader.getSystemClassLoader()`**。
    - 宿主内禁止使用 `kotlinx.coroutines.Dispatchers.IO` / `Default`（核心线程永驻并钉死旧 `ClassLoader`），改用受控 `ThreadPoolExecutor`；调用 `Executors.newSingleThreadExecutor()` 退出时必须在 `shutdownNow()` 后额外在 `finally` 调用 `shutdown()` 解除 JDK `Cleaner` 注册。

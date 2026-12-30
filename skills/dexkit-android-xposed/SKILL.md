@@ -107,6 +107,7 @@ Practical contract for using `org.luckypray:dexkit` (verified baseline `2.3.1`, 
 | Old `LspModuleClassLoader` stuck across hot reloads (`pending` grows) | `MMKV` JNI global ref, `RecyclableBridge.close()` instead of `destroy()`, or `InstanceUtil` `AdaptiveLoaderCache` inside hooked host | Move `MMKV + DexKitCacheBridge` to `:resolver`; call `bridge.destroy()` in `finally`; replace `getMethodInstance`/`getFieldInstance` with pure-Java `HostDescriptorReflector`. |
 | Unexpected `<clinit>` or `UnsatisfiedLinkError: NativeReflect` on worker thread | Calling `DexMethod.getMethodInstance(loader)` in a hooked host where `libdexkit.so` is not loaded | Replace with pure-Java `Class.forName(name, false, loader)` + `getDeclaredMethod` + exact descriptor/return-type verification. |
 | Native `SIGABRT` on teardown / shared thread-pool destroy | Pre-`2.3.0` shared query scheduler destruction race | Upgrade to DexKit `2.3.1+`, destroy bridges deterministically in `finally`, serialize overlapping bridges. |
+| Fixed scanner still reports degraded (`22/24`) after hot reload, or R8 update breaks `paramTypes` / `Continuation` matcher | Stale `savedInstanceState` `handoffBundle` reused without bundle schema check, poisoned `<domain>:present` empty cache, R8 parameter-order flip `(A, B) → (B, A)`, or obfuscated `kotlin.coroutines.Continuation` | Gate `handoffBundle` on **both** `hostVersionCode` and explicit bundle schema; bump domain + outer `*-bundle-vN` + handoff schemas together and log `queryWithPresence` failures; use `paramCount` + `paramTypeNames.toSet()` for independent params and avoid literal `"kotlin.coroutines.Continuation"` in obfuscated suspend matchers. |
 | Main UI process maps `libdexkit.so` or corrupts `:resolver` MMKV | Main process called a scanner directly against a `SINGLE_PROCESS_MODE` MMKV store | Route all scans strictly through `:resolver` `ContentProvider`; never call scanner `resolve()` from the main UI process. |
 
 ---
@@ -133,10 +134,15 @@ Practical contract for using `org.luckypray:dexkit` (verified baseline `2.3.1`, 
      (`QUERY`), and `destroy()`/`close()` in `finally`.
 4. **Write C++-friendly strict role-proof matchers & pure-Java host reflection**:
    - Use exact `usingEqStrings` (`findFirst = false`), `getClassData(owner)?.methods`, memoized
-     anchor lookups, and hintless structural fallbacks only when primary markers are empty.
+     anchor lookups, and hintless structural fallbacks only when primary markers are empty. For
+     obfuscated methods where R8 can reorder independent parameters or rename
+     `kotlin.coroutines.Continuation`, prefer `paramCount` + `paramTypeNames.toSet()` (or companion
+     domain-type + string/call anchors) over order-sensitive `paramTypes(...)` or literal
+     `"kotlin.coroutines.Continuation"`, and always log domain failures inside `queryWithPresence`.
    - Reflect descriptors in hosts via pure-Java `Class.forName(name, false, loader)` (never
-     `InstanceUtil` / `getMethodInstance`), and pass validated `handoffBundle` across API 102 hot
-     reload for 0-IPC recovery.
+     `InstanceUtil` / `getMethodInstance`), and pass validated `handoffBundle` (gated on both
+     `hostVersionCode` and explicit bundle schema version) across API 102 hot reload for 0-IPC
+     recovery.
 5. **Verify on three layers**:
    - **Offline / JVM**: run queries offline against pulled OEM APKs (`libdexkit.dylib`/`.so` +
      `dexkit.jar`) and unit-test cache schema isolation, negative-cache empty lists, pure-Java
