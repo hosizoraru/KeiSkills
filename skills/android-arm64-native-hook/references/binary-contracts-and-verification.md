@@ -19,6 +19,7 @@
 - **跨函数语义与槽位自洽证明**：
   - 不只看字节形似，还须把多个关联函数的结构事实交叉钉死：例如分配器尺寸标签 ↔ 字段偏移、类 `CID` ↔ 内联类型检查 ↔ 可空转换桩、多个调用点共享同一控制器对象池槽且 4 个池槽互异、栈图根位图非重叠等。
   - **版本渐进可选位点（`0..1`）与有界 CFG 扫描替代固定偏移**：对于仅在较新构建才出现的次级交互/外观位点（如低版本尚不存在某辅助方法），须采用严格 `0..1` fail-closed 契约（`count == 0` 仅跳过该可选位点，**`count > 1` 仍整组拒接**）；遇到中间版本因内联增删导致函数内偏移平移（如 `+0xc`）时，用带局部 CFG 关系断言的有界扫描（如验证 `app_join == app_gate + 0x10c`）替代脆性硬编码偏移，严禁按版本号分支。
+  - **跨层原子可选子组（Atomic Optional Subgroup）与零额外扫描折叠**：当优化或防护能力需要联合跨层位点（例如 Flutter 框架层 `RendererBinding.drawFrame` 配对 OEM 窗口管理层生命周期钩子）时，应把它们收敛进既有遍历遍次中作为**全有或全无的原子可选子组**，在发现、补丁容量预算、近邻 `mmap` 链接与安装阶段全部与核心能力隔离降级（任一成员失配、超界或回退时仅清零该子组而不伤及核心 Phase A/B）；且若对应功能在启动锁存态未开启（`boot_active == 0`），直接跳过子组链接与落盘（零无谓打桩）。
   - 最终发布配置时，用原子 CAS 将 profile 绑定到非零磁盘文件 SHA-256（幂等且不可被覆盖替换），并在写码前复核关键指令词。
 
 ### 1.2 零放松的二阶扫描加速（杜绝冷启动 5s ANR）
@@ -82,12 +83,12 @@
   2. **歧义与内部入边注入**：把已验证函数完整复制到 RX 段零填充区验证重复地址拒绝；向补丁窗口内部逐个偏移注入 5 类 ARM64 分支验证 `NoInteriorBranches`；对双尾跳转测试“只改一条跳转目标”验证拆分尾跳拒绝。
   3. **内存边界与事务回滚**：`mmap` + `PROT_NONE` 保护页防越界读；模拟 4K/16K/64K 页边界、跨页 16 字节写入以及 `mprotect` 恢复失败回滚。
   4. **正重定位自证（防隐式硬编码）**：主动篡改 ELF 填充字节、跨越 `MOVZ`/`MOVK` 进位边界递增 `CID`、整体平移对象池槽号、把完整函数搬迁到 RX 填充区，断言解析器**仍能精确找到搬迁后的新地址**。
-  5. **独立预言机对账、跨模块零位点重叠、全解析器指纹回归与多模块双向交叉打桩自证**：把主机解析出的每个 RVA 与独立 `.gnu_debugdata` + Capstone 预言机逐项比对；同库存在多个独立特性解析器（如 `pad_dock` 与 `pad_recents`）时，在全量固件矩阵中显式断言**地址集合严格互斥（0 重叠位点）**，并对分层可选子能力（如基础层 + 悬浮扩展层）注入单点变异证明**子能力损坏仅关闭扩展位而基础层保持完好**；维护单可执行体“全解析器指纹回归”驱动（按 `PT_LOAD` 的 `p_vaddr` 布局映射，一次输出全部生产解析器的 `key=value` 偏移、FNV 哈希、耗时及可选 `--dump-patches` 补丁清单一览，配合 `--record` / `--baseline` / `--sanitize`），在做扫描加速或结构重构时可毫秒级自证跨全量固件零漂移与零 UB；当需证明与另一原生模块（如 `MiuiBackGestureHook`）共存时，在离线 ELF 副本上按**双向加载顺序**（先打对方全部 4B/16B 补丁再跑己方解析器，以及先打己方全部补丁再跑对方解析器）交叉验证 0 差异，并显式审计 4 KiB 与 16 KiB 同页临近位点。
+  5. **独立预言机对账、跨模块零位点重叠、全解析器指纹回归与多模块双向交叉打桩自证**：把主机解析出的每个 RVA 与独立 `.gnu_debugdata` + Capstone 预言机逐项比对；同库存在多个独立特性解析器（如 `pad_dock` 与 `pad_recents`）时，在全量固件矩阵中显式断言**地址集合严格互斥（0 重叠位点）**，并对分层可选子能力与跨层原子可选子组（如基础层 + 悬浮扩展层 + 隐藏浮窗空帧守卫子组）分别注入单点变异证明**任一子组成员损坏仅整组关闭该可选子组，核心基础层与既有扩展层仍 100% 保持有效**；维护单可执行体“全解析器指纹回归”驱动（按 `PT_LOAD` 的 `p_vaddr` 布局映射，一次输出全部生产解析器的 `key=value` 偏移、FNV 哈希、耗时及可选 `--dump-patches` 补丁清单一览，配合 `--record` / `--baseline` / `--sanitize`），在做扫描加速或结构重构时可毫秒级自证跨全量固件零漂移与零 UB；当需证明与另一原生模块（如 `MiuiBackGestureHook`）共存时，在离线 ELF 副本上按**双向加载顺序**（先打对方全部 4B/16B 补丁再跑己方解析器，以及先打己方全部补丁再跑对方解析器）交叉验证 0 差异，并显式审计 4 KiB 与 16 KiB 同页临近位点。
   6. **零固件主机 CI 与跨标准库/编译器可移植性（macOS/NDK `libc++` vs Linux `libstdc++`/GCC）**：将无 OEM `.so` 依赖的纯主机 C++ 单元测试与合成负例/状态机测试收敛至统一 runner，在 Linux CI 常态开启 `-std=c++17 -UNDEBUG -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all`。**严禁依赖 `libc++` 间接头文件传递**（例如 macOS/NDK 的 `libc++` 常间接带入 `<atomic>`、`<cstdint>`、`<utility>`，在 Linux `libstdc++` 下会直接报 `no template named 'atomic'`），生产 `.cpp` 与测试文件均须显式 IWYU 包含所用标准头文件；Clang 专有内建（如 `__atomic_fetch_max`）必须以 `#if defined(__has_builtin)` + `#if __has_builtin(...)` 门控并附 `__atomic_compare_exchange_n` CAS 回退；`<android/log.h>` 等宿主桩应收敛至单一共享 stub 目录，NDK 路径动态从环境变量 / `local.properties` 探测，绝不硬编码本机路径；另注意 AGP 9.x 会在配置阶段急切校验 `ndkVersion`（即便仅运行 `:app:testDebugUnitTest`），CI 的 Gradle JVM Job 不可盲目跳过 NDK 安装。
 
 ### Layer 2：链接态 ARM64 机器码执行与 `.text` / `.rodata.*` SHA-256 验真
 - 离线用 **Unicorn ARM64**（或原生 ARM64 主机 + Mach-O/ELF 未重定位 `.text` 逐字节校验）直接加载并执行 Release 构建产出的未剥离 `.so` 桥接机器码，覆盖边界条件（如把单宿主对象末尾贴在可读内存页尾，一旦误读双宿主偏移立即触发页错误捕获 OOB；对无重定位 `.rodata.<feature>` 统一槽表须同时覆盖首尾极限槽位、关闭强制跳转门控、全选项位组合以及精确 IEEE-754 浮点计算）。所有独立复制至近邻 RX 页的 `.S` 桥接模板一律放入 `.section .rodata.<name>,"a",%progbits` 且 PC 相对加载全部使用本地 `.L...` 标签，杜绝全局符号在独立 `.o` 仿真中生成未解析 `R_AARCH64_LD_PREL_LO19` 重定位导致 `UC_ERR_READ_UNMAPPED`。
-- **防止“测的不是包的”**：在发布/验收时，显式核对打入已签名 Release APK 中的剥离 `lib/arm64-v8a/lib*.so` 与受测未剥离 `.so` 的 **`.text` 段、`.rodata` 段 SHA-256 及每个无重定位 `.rodata.<feature>` 桥接模板字节切片完全一致**（注意 LLD 链接会将各 `.rodata.<feature>` 合并进统一 `.rodata`，单段比对须按模板精确字节包含校验，全段则直接比对剥离与未剥离 `.so` 的 `.text` + `.rodata` SHA-256），并留存 APK、`mapping.txt` 与未剥离 `.so`。
+- **防止“测的不是包的”与隔离洁净构包**：在发布/验收时，显式核对打入已签名 Release APK 中的剥离 `lib/arm64-v8a/lib*.so` 与受测未剥离 `.so` 的 **`.text` 段、`.rodata` 段 SHA-256 及每个无重定位 `.rodata.<feature>` 桥接模板字节切片完全一致**（注意 LLD 链接会将各 `.rodata.<feature>` 合并进统一 `.rodata`，单段比对须按模板精确字节包含校验，全段则直接比对剥离与未剥离 `.so` 的 `.text` + `.rodata` SHA-256），并留存 APK、`mapping.txt` 与未剥离 `.so`。若主工作区同时滞留未验收的无关大改动，须在临时分离 `git worktree` 中仅引入目标补丁洁净构建 Release APK，完成字节 parity 核验与真机验收后立即删除临时 worktree，杜绝未验收代码污染真机。
 
 ### Layer 3：真机验收五步闭环（离线仿真无法替代真机）
 离线仿真对被调 Dart 函数打了桩，无法替代真实 Dart GC、Flutter 渲染管线、SELinux 策略与 OEM 系统调度。每次原生适配或发版须在授权真机分别给出五栏独立证据：

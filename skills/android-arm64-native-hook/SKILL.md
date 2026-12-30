@@ -62,6 +62,7 @@ description: >-
 | 重启设备后，启动锁存（Boot-Latched）特性首启不生效、手动重启一次宿主才恢复 | `onSystemServerStarting` 早于 `LauncherAppsService` 发布；宿主 `libapp.so` 早于注册回调即发 Pre-Dart 引导事务，Broker 尚未启动返回 `STATUS_INACTIVE (3)` 且 C++ 未重试该状态，或偏好异常被静默折算为 `0` | 私有 Binder `onTransact` 先清身份懒恢复服务/兜底 `systemContext` 并还原调用方身份再验权；偏好异常记日志返 `STATUS_BUSY`；C++ 同时对 `STATUS_BUSY` 与 `STATUS_INACTIVE` 做有限退避重试。 |
 | App 内点击重启宿主后一直卡在“等待响应/接收”，切回宿主再回 App 才恢复 | ① 状态探针比新进程材质同步早数毫秒返回，首份报告带新 PID 但材质 ACK 全为 `null`；② 客户端 `isSettled` 在 `UNAVAILABLE` 或未收齐 ACK 时误判收敛提前退出重试；③ 页面轮询随后休眠 30s 且缺乏后台唤醒兜底 | 状态探针观测到新进程或脏变更时在同条持久通道先同步材质再回报；App 强校验新 `(pid, startTicks)` 与全项 ACK + 退避轮询唤醒；重启广播 1.8s 后仍无新进程时后台轻触宿主 Provider 兜底拉起。 |
 | 同库新增 Hook 后，原本正常的旧模块解析突然失败 | 新模块在旧模块扫描 `libapp.so` 之前就改写了共享代码页 | 拆分为两阶段：在原始只读镜像上统一完成所有模块 `Prepare` 发现，再按固定顺序安装补丁。 |
+| 启用 Flutter 多视图辅助浮窗（隐藏态 `alpha == 0`）后，静止时无法降频到 1 Hz LTPO、持续触发 `passBlur` 或 OEM `powerkeeper` 低帧率告警 | 任意非可视/离屏 Ticker 触发 `ScheduleFrame` 时，`RendererBinding.drawFrame` 的空 `_dirtyViewIds` 兜底路径（`cbz x1`）会对所有辅助 `RenderView`（含隐藏浮窗 `viewId > 0`）盲目执行 `compositeFrame` | 用跨层原子可选子组追踪隐藏态 `viewId`（创建前/无条件关闭汇合点/`setAlpha` 严格 `±0.0` 门控），在 `drawFrame` 空集合分支按 `cbnz x1` 零访存快退并仅跳过隐藏浮窗合成；详见 [references/dart-aot-arm64-abi.md](./references/dart-aot-arm64-abi.md) §5.10。 |
 | 离线 Unicorn/主机测试全绿，真机却无效果或闪退 | ① 离线未核对 APK 内剥离 `.so` 与受测未剥离 `.so` 的 `.text`/`.rodata.<feature>` SHA-256；② 离线对被调 Dart 函数打了桩，未跑真实 GC/渲染；③ 热重载后旧代原生 `.so` 仍在跑；④ 仅验静止截图漏掉 1–2 帧过渡闪烁或手势误触 | 核对 `.text`/`.rodata.*` 摘要、`/proc/<pid>/maps` 新 APK inode、同 PID 能力位图与策略往返实测；过渡动效须以逐帧/慢放录屏验收；Native 字节变更必须重启对应原生进程生效。 |
 
 ---
