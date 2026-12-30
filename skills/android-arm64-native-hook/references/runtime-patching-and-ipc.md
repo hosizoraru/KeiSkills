@@ -158,3 +158,6 @@ Android SELinux 策略禁止 `system_server` 与应用进程直接监听或连�
 3. **`A → B → A` 状态回执记录实发值**：异步发布完成后，`RecordPublication` 必须写入**本次实际发送的 `(state, generation, owner_epoch)` 快照**，绝不可把发送完毕瞬间已变化的当前实时值记作“已送达”，否则发送 `B` 期间状态切回 `A` 会被误认为已同步而永久丢失修正广播。
 4. **轻量按需重映射自检**：可在低频用户输入边界检查关键补丁页是否被意外还原，检测到重映射时先失效旧 `owner_epoch`、完成上述双静默排空后再重装，避免盲目高频轮询 `/proc/self/maps`。
 5. **复用现有策略工作线程 `WaitForFd` 派发 Dart→Java 用户动作（零新增线程）**：当 Dart 汇编钩子需要触发由 Java 侧执行的低频用户动作（例如桌面搜索胶囊改跳指定应用）时，不必另起后台线程；直接把 `EFD_NONBLOCK` `eventfd` 并入既有策略线程的 `WaitForFd` 与断连退避等待循环中 `poll`，醒来排空计数后向 `system_server` Java Broker 发送专属已认证 Binder 事务执行启动逻辑，既维持恒定线程数、复用 `SO_PEERCRED`/调用方身份校验，又天然跨越 API 102 Java 热重载自愈。
+6. **32 位能力掩码满载（bit 31 / `0xFFFFFFFF`）防有符号 `-1` 哨兵碰撞，以及默认开启偏好的未连通竞态门控**：
+   - 当 32 位能力掩码用满 bit 31（`1u << 31u`）且全能力就绪时，C++ `uint32_t` 掩码 `0xFFFFFFFF` 在 Kotlin/Java 有符号 `Int` 中等于 **`-1`**。若运行时状态文本协议把 `null`/缺失哨兵编码为 `"-1"`、把有效掩码按 `Int.toString()` 输出，全能力就绪会被静默解码成 `null` 导致全套能力离线！必须按**无符号十进制**编码与解析（`caps.toUInt().toString()` → `"4294967295"`，解码走 `toLongOrNull()?.toInt()`，严格保留 `"-1"` 仅作 `null` 哨兵），所有十六进制日志用 `toUInt().toString(16)`；未来扩第 33 位时须先升级 64 位能力掩码或 greeting 扩展。
+   - 凡引入**默认开启**开关（`default = true`）且由原生租约控制的功能，Java 同步器在 `RemotePreferences == null`（尚未连通）时**严禁**回退读默认值直接下发 `enabled = 1`（否则会抢在用户持久化的 `false` 之前短暂开启），必须早退等待 `RemotePreferences` 连通回调与脏通道重同步后再按真实偏好下发。
