@@ -153,6 +153,18 @@ Practical contract for using `org.luckypray:dexkit` (verified baseline `2.3.1`, 
    - **Release R8 + 2-round API 102 hot reload**: confirm minified Release preserves DexKit consumer
      rules, does not leak old `ClassLoader`s, and passes 2 consecutive in-place updates on device.
 
+## When to Migrate Off Bundled DexKit (`libxposed` API 103 `openDex`)
+
+When targeting **LSPosed `8013+` / `libxposed` API 103** (`io.github.libxposed:api:103.0.0-20270102.103348-5+`),
+modules can replace bundled `org.luckypray:dexkit` (plus transitive `flatbuffers-java`,
+`dev.rikka.ndk.thirdparty:cxx`, `libdexkit.so`, and LGPL-3.0/GPL-3.0 notice obligations) with
+framework-provided `XposedInterface.openDex()` / `DexDatabase` SQL queries. Keep this skill for
+API 102-only targets or historical audits, and consult
+`libxposed-api102-hotreload/references/api103-opendex-migration.md` for the verified API 103
+migration contract (LSPosed 8013 `min=102/target=103` probing, `SinceApiDetector` isolation,
+`AppComponentFactory` wrapper `ClassLoader` parent unwrapping, `CancellationSignal` retirement,
+and multi-DEX SQL invariants).
+
 ## References
 
 - **[references/pitfalls-and-patterns.md](./references/pitfalls-and-patterns.md)**: Production

@@ -1,15 +1,17 @@
 ---
 name: libxposed-api102-hotreload
 description: >-
-  Design, audit, diagnose, and fix libxposed API 102 automatic hot reload
+  Design, audit, diagnose, and fix libxposed API 102/103 automatic hot reload
   (`autoHotReload=true`, `onHotReloading`/`onHotReloaded`, `HookHandle.replaceHook`,
-  `XposedService.getRunningTargets`/`hotReloadModule`) for Android Xposed modules
-  on LSPosed. Use whenever an in-place update triggers LSPosed "Auto hot reload failed"
-  or stuck "RELOADING" notifications (`status=1`/`status=4`/`PROCESS_DIED`/`FAILED`/
-  `STALE`/`UNSUPPORTED`), when post-update `RemotePreferences` broadcasts silently stop
-  reaching reloaded hosts (e.g. infinite runtime-status query timeout despite `UP_TO_DATE`),
-  when auditing or implementing API 102 hook retirement, ClassLoader/DEX leak fixes, or
-  native `.so` boundaries, or before ever considering disabling `autoHotReload`.
+  `XposedService.getRunningTargets`/`hotReloadModule`) and API 103 `openDex`/`DexDatabase`
+  migration for Android Xposed modules on LSPosed. Use whenever an in-place update triggers
+  LSPosed "Auto hot reload failed" or stuck "RELOADING" notifications (`status=1`/`status=4`/
+  `PROCESS_DIED`/`FAILED`/`STALE`/`UNSUPPORTED`), when post-update `RemotePreferences`
+  broadcasts silently stop reaching reloaded hosts (e.g. infinite runtime-status query timeout
+  despite `UP_TO_DATE`), when migrating from DexKit to API 103 `openDex`/`DexDatabase`
+  (`SinceApiDetector`, `CancellationSignal` hot-reload retirement, wrapper `ClassLoader`
+  parent unwrapping), or when auditing API 102/103 hook retirement, ClassLoader/DEX leaks, or
+  native `.so` boundaries.
 ---
 
 # libxposed API 102 自动热重载工程指南
@@ -75,7 +77,7 @@ description: >-
 6. **线程、协程、本地存储与系统缓存防泄漏基线**：
    - 所有模块自建 `Thread` / `HandlerThread` / 线程池工厂必须设置 `isDaemon = true` 且 **`contextClassLoader = ClassLoader.getSystemClassLoader()`**。
    - 宿主内禁止使用 `kotlinx.coroutines.Dispatchers.IO` / `Default`（核心线程永驻并钉死旧 `ClassLoader`），改用受控 `ThreadPoolExecutor`；调用 `Executors.newSingleThreadExecutor()` 退出时必须在 `shutdownNow()` 后额外在 `finally` 调用 `shutdown()` 解除 JDK `Cleaner` 注册。
-   - 宿主内禁止直接实例化 `MMKV` 或长期持有 `DexKit`：移至不在 `scope.list` 内的独立 `:resolver` Provider 进程，宿主只传序列化字符串；`RecyclableBridge` 必须在 `finally` 调 `destroy()`（而非仅 `close()`）。
+   - 宿主内禁止直接实例化 `MMKV` 或长期持有 `DexKit`：移至不在 `scope.list` 内的独立 `:resolver` Provider 进程，宿主只传序列化字符串；`RecyclableBridge` 必须在 `finally` 调 `destroy()`（而非仅 `close()`）。若目标框架为支持 API 103 `openDex`/`DexDatabase` 的 LSPosed（`8013+`），可直接迁移至框架内建 DexSQL 并彻底移除内置 DexKit：保持 `minApiVersion=102 / targetApiVersion=103` 直接探测 `openDex`、单文件隔离 `@SuppressLint("XposedNewApi")`、仅用带 `CancellationSignal` 的 `Batch.execute()` 在退场时 `cancelAll()`（严禁在 `onHotReloading()` 跨线程 `close()`）、对 `AppComponentFactory` 包装 `ClassLoader`（如 `PathRootClassLoader`）做带 `expectedPath` 守卫的父链解包，且 `FileChannel.map` 仅限不可变系统分区；完整契约见 [references/api103-opendex-migration.md](./references/api103-opendex-migration.md)。
    - 全部 **15 类已实证保留/泄漏根（含 `LoadedApk.mLocation`、`ConnectivityManager.sMethodFlagsCache`、`SQLiteDatabase.mThreadSession`、`TelephonyRegistryManager` Binder 包装、自定义 `View`/Compose `SlotTable`，以及 LSPosed 7971 应用进程冷启动首代框架句柄表常驻与 `stalled` 隔离策略）与并发退场模式**及 **DEX GC 完成屏障** 见 [references/leak-roots-and-patterns.md](./references/leak-roots-and-patterns.md)。
 7. **App 侧恢复与跨代回执身份**：
    - `XposedService.getRunningTargets()` 是唯一真值；`FAILED` 与 `STALE` 均须纳入恢复列表，并移除 App 侧二次进程白名单过滤。
