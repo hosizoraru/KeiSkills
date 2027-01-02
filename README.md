@@ -1,12 +1,13 @@
 # KeiSkills
 
-Shared agent skills maintained as a single source of truth for Android, HyperOS, Xposed (`libxposed`), and MIUIX development. Designed to sync across coding agents (Antigravity, Codex, Claude Code) via [Magpie](https://usemagpie.ai) or to be copied as a one-way snapshot into consumer repositories' `.agents/skills/`.
+Shared agent skills maintained as a single source of truth for Android, HyperOS, Xposed (`libxposed`), and MIUIX development. Designed to sync across coding agents (Antigravity, Codex, Claude Code) via [Magpie](https://usemagpie.ai) or to be installed directly into global or project skills directories.
 
 ## Included Skills
 
 | Skill | Scope |
 | --- | --- |
 | [`android-arm64-native-hook`](skills/android-arm64-native-hook/) | ARM64 native hooks in Xposed/LSPosed modules: `native_init`, near-`mmap` detours, stripped C++/Rust `.so` hooks, unified Phone/Pad Flutter/Dart AOT `libapp.so` bridges, and Binder `socketpair` IPC across API 102 reloads. |
+| [`android-compose-typography`](skills/android-compose-typography/) | Android Jetpack Compose & MIUIX typography and visual hierarchy: proximity spacing over divider clutter, Pad/foldable reading measure, `LineBreak.Heading`/`Paragraph`, `tnum` tabular numerals, NBSP value-unit pairs, inline monospace optical scaling, and font-scale safety. |
 | [`android-file-uri-engineering`](skills/android-file-uri-engineering/) | Android file, URI, `ContentProvider`, `MediaStore`, `FileProvider`, clipboard/share staging, single-FD `ImageDecoder`, cache sweeping, and large-file zero-copy/streaming (`SeekableByteChannel`, `ProxyFileDescriptorCallback`, HTTP Range + strong `ETag`) patterns. |
 | [`dexkit-android-xposed`](skills/dexkit-android-xposed/) | LuckyPray DexKit (`org.luckypray:dexkit`) in Android/Xposed modules: `:resolver` isolation, caching, FlatBuffers/hot-reload leak fixes, query optimization, and LGPL 3.0 compliance notes. |
 | [`glasmio-compose-ui`](skills/glasmio-compose-ui/) | iOS 27 Liquid Glass Android Jetpack Compose UI with Glasmio: MeiloX-style composite-build & SFCompose symbol trimming, `GlasmioAdaptiveNavigationScaffold` / `GlasmioNavigationScaffold` / `GlasmioDecoratedNavDisplay` / `GlasmioFloatingSearch`, backdrop ownership, real-device pitfalls, and MIUIX crosswalk. |
@@ -24,6 +25,7 @@ KeiSkills/
 │   └── sync-to-magpie.sh   # Offline / local-preview fallback copy script
 └── skills/
     ├── android-arm64-native-hook/
+    ├── android-compose-typography/
     ├── android-file-uri-engineering/
     ├── dexkit-android-xposed/
     ├── glasmio-compose-ui/
@@ -83,7 +85,7 @@ Supported environment overrides:
 
 1. Edit and commit skill updates **only** in this repository under `skills/`. Keep files free of local machine paths (e.g. `/Users/...`) and personal emails.
 2. Push changes to GitHub (`git push origin main`), then run `magpie library skill update <skill-name>` only for the changed skill(s) so Magpie pulls from `hosizoraru/KeiSkills` without checking unrelated repositories.
-3. For consumer repositories that bundle skills for Fork/PR contributors (such as `KeiHome`), copy updated folders one-way from `skills/` into the target repo's `.agents/skills/` rather than editing both places.
+3. For consumer repositories (such as `KeiHome`, `KeiMi`, `KeiNet`, `KeiGH`, `KeiOS`), prefer linking contributors to this repository rather than duplicating shared skills into workspace `.agents/skills/` (workspace copies shadow global skills and drift out of date). Keep only repo-exclusive skills in workspace `.agents/skills/`, or treat any deliberate fork/offline copy as a one-way read-only snapshot.
 
 ## Scope & Attribution
 
@@ -95,6 +97,7 @@ Supported environment overrides:
   - [`libxposed`](https://github.com/libxposed) API 102 documentation and source
   - [`wxxsfxyzm/InstallerX-Revived`](https://github.com/wxxsfxyzm/InstallerX-Revived) (GPL-3.0; large-file descriptor, block-cache, and HTTP Range streaming design concepts — check license compatibility before reusing upstream code)
   - Xiaomi HyperOS Super Island & Focus Notification official documentation (`dev.mi.com`)
+  - [Notes by Cuvii — Typography](https://cuvii.dev/notes/zh/typography/), W3C CLREQ, and Matthew Butterick's *Practical Typography* (adapted for Android Jetpack Compose & MIUIX)
 - Some skill notes reference example implementation paths in companion projects (`KeiHome`, `KeiMi`, `KeiOS`) as optional context; verify against your own target repository and resolved dependencies.
 
 ## License
